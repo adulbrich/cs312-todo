@@ -53,7 +53,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # v1.2.3 -> v1.2.3, v1.2, v1; main -> main; every build -> sha-<short>.
+      # v1.2.3 -> v1.2.3, v1.2, v1; main -> main and sha-<short>.
+      # sha tags are for main only: v1.x.y and v2.x.y share commits, and
+      # their builds would otherwise overwrite each other's sha tag.
       # No "latest": activities pin a version.
       - id: meta
         uses: docker/metadata-action@v6
@@ -65,7 +67,7 @@ jobs:
             type=semver,pattern=v{{major}}.{{minor}}
             type=semver,pattern=v{{major}}
             type=ref,event=branch
-            type=sha
+            type=sha,enable={{is_default_branch}}
 
       # Cross-compiled in the Dockerfile, so no QEMU is needed for arm64.
       - uses: docker/build-push-action@v7

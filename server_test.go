@@ -292,7 +292,7 @@ func TestFaultsAPI(t *testing.T) {
 }
 
 func TestLatencyFault(t *testing.T) {
-	const delay = 60 * time.Millisecond
+	const delay = 120 * time.Millisecond
 	app := newTestApp(t, func(c *Config) { c.Faults.Latency = delay })
 
 	start := time.Now()
@@ -308,8 +308,10 @@ func TestLatencyFault(t *testing.T) {
 
 	// The delay happens inside the instrumentation, so the histogram sees it.
 	metrics := app.do("GET", "/metrics", "").Body.String()
-	if !strings.Contains(metrics, `http_request_duration_seconds_bucket{method="GET",path="/api/tasks",status="200",le="0.05"} 0`) ||
-		!strings.Contains(metrics, `http_request_duration_seconds_bucket{method="GET",path="/api/tasks",status="200",le="0.1"} 1`) {
+	// 120ms lands above the 0.1 bucket and, with ample room for a slow CI
+	// runner under -race, below 0.25.
+	if !strings.Contains(metrics, `http_request_duration_seconds_bucket{method="GET",path="/api/tasks",status="200",le="0.1"} 0`) ||
+		!strings.Contains(metrics, `http_request_duration_seconds_bucket{method="GET",path="/api/tasks",status="200",le="0.25"} 1`) {
 		t.Fatalf("histogram does not reflect the injected latency:\n%s", grepLines(metrics, "/api/tasks"))
 	}
 }
@@ -329,6 +331,8 @@ func TestMetrics(t *testing.T) {
 	app.do("GET", "/api/tasks/3", "")
 	app.do("GET", "/does-not-exist", "")
 	app.do("GET", "/faults", "")
+	app.do("FOOBAR1", "/does-not-exist", "")
+	app.do("FOOBAR2", "/api/tasks", "")
 	rec := app.do("GET", "/metrics", "")
 	wantStatus(t, rec, 200)
 	body := rec.Body.String()
@@ -336,6 +340,8 @@ func TestMetrics(t *testing.T) {
 		`http_request_duration_seconds_count{method="GET",path="/api/tasks",status="200"} 1`,
 		`http_request_duration_seconds_count{method="GET",path="/api/tasks/{id}",status="200"} 1`,
 		`http_request_duration_seconds_count{method="GET",path="unmatched",status="404"} 1`,
+		`http_request_duration_seconds_count{method="OTHER",path="unmatched",status="404"} 1`,
+		`http_request_duration_seconds_count{method="OTHER",path="unmatched",status="405"} 1`,
 		`le="0.3"`,
 		`todo_build_info{goversion="go`,
 		`version="v2.1.0"} 1`,
@@ -347,6 +353,9 @@ func TestMetrics(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics missing %q", want)
 		}
+	}
+	if strings.Contains(body, "FOOBAR") {
+		t.Error("arbitrary methods must collapse into OTHER")
 	}
 	if strings.Contains(body, `path="/faults"`) {
 		t.Error("requests to /faults must not appear in metrics")

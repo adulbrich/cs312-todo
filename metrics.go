@@ -49,7 +49,18 @@ func NewMetrics(version string, store *Store) *Metrics {
 
 // Observe records one finished request.
 func (m *Metrics) Observe(method, path string, status int, elapsed time.Duration) {
-	m.duration.WithLabelValues(method, path, strconv.Itoa(status)).Observe(elapsed.Seconds())
+	m.duration.WithLabelValues(methodLabel(method), path, strconv.Itoa(status)).Observe(elapsed.Seconds())
+}
+
+// methodLabel keeps the label set fixed: HTTP accepts any token as a method,
+// and recording each one would let clients create unbounded time series.
+func methodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return method
+	}
+	return "OTHER"
 }
 
 // Handler serves /metrics.
