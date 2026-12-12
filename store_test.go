@@ -1,0 +1,271 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func openMemory(t *testing.T) *Store {
+	t.Helper()
+	s, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func sameTask(a, b Task) bool {
+	return a.ID == b.ID && a.Title == b.Title && a.Done == b.Done && a.CreatedAt.Equal(b.CreatedAt)
+}
+
+func TestStoreCRUD(t *testing.T) {
+	ctx := context.Background()
+	s := openMemory(t)
+
+	created, err := s.Create(ctx, "  Write the runbook  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ID != 1 || created.Title != "Write the runbook" || created.Done {
+		t.Fatalf("unexpected task %+v", created)
+	}
+
+	done, err := s.SetDone(ctx, created.ID, true)
+	if err != nil || !done.Done {
+		t.Fatalf("SetDone: %+v, %v", done, err)
+	}
+	got, err := s.Get(ctx, created.ID)
+	if err != nil || !got.Done {
+		t.Fatalf("Get after SetDone: %+v, %v", got, err)
+	}
+
+	open, closed, err := s.Counts(ctx)
+	if err != nil || open != 0 || closed != 1 {
+		t.Fatalf("Counts = %d, %d, %v; want 0, 1", open, closed, err)
+	}
+
+	if err := s.Delete(ctx, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(ctx, created.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get after Delete: %v, want ErrNotFound", err)
+	}
+	if err := s.Delete(ctx, created.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second Delete: %v, want ErrNotFound", err)
+	}
+	if _, err := s.SetDone(ctx, 99, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetDone missing: %v, want ErrNotFound", err)
+	}
+}
+
+func TestStoreTitleValidation(t *testing.T) {
+	ctx := context.Background()
+	s := openMemory(t)
+	for _, title := range []string{"", "   ", strings.Repeat("x", maxTitleLen+1)} {
+		if _, err := s.Create(ctx, title); !errors.Is(err, ErrInvalidTitle) {
+			t.Errorf("Create(%d chars) = %v, want ErrInvalidTitle", len(title), err)
+		}
+	}
+	// The limit counts characters, not bytes.
+	if _, err := s.Create(ctx, strings.Repeat("é", maxTitleLen)); err != nil {
+		t.Errorf("200 multibyte characters rejected: %v", err)
+	}
+}
+
+func TestStoreSeedOnlyWhenEmpty(t *testing.T) {
+	ctx := context.Background()
+	s := openMemory(t)
+	if err := s.Seed(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Seed(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := s.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != len(demoTasks) {
+		t.Fatalf("got %d tasks after seeding twice, want %d", len(tasks), len(demoTasks))
+	}
+	for i, task := range tasks {
+		if !sameTask(task, demoTasks[i]) {
+			t.Errorf("task %d = %+v, want %+v", i, task, demoTasks[i])
+		}
+	}
+}
+
+func TestStoreResetIsDeterministic(t *testing.T) {
+	ctx := context.Background()
+	s := openMemory(t)
+	if err := s.Seed(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, "extra"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks, err := s.Reset(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != len(demoTasks) || !sameTask(tasks[0], demoTasks[0]) {
+		t.Fatalf("Reset returned %+v", tasks)
+	}
+	// IDs restart: the next task gets the ID after the seed.
+	next, err := s.Create(ctx, "after reset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.ID != int64(len(demoTasks)+1) {
+		t.Fatalf("next ID after reset = %d, want %d", next.ID, len(demoTasks)+1)
+	}
+
+	empty, err := s.Reset(ctx, "")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("Reset without seed = %+v, %v", empty, err)
+	}
+}
+
+func TestStoreGateMakesEverythingUnavailable(t *testing.T) {
+	ctx := context.Background()
+	s := openMemory(t)
+	down := true
+	s.SetGate(func() bool { return down })
+
+	checks := map[string]error{
+		"Ping":   s.Ping(ctx),
+		"Seed":   s.Seed(ctx, "demo"),
+		"Delete": s.Delete(ctx, 1),
+	}
+	_, checks["List"] = s.List(ctx)
+	_, checks["Get"] = s.Get(ctx, 1)
+	_, checks["Create"] = s.Create(ctx, "x")
+	_, checks["SetDone"] = s.SetDone(ctx, 1, true)
+	_, _, checks["Counts"] = s.Counts(ctx)
+	_, checks["Reset"] = s.Reset(ctx, "demo")
+	for name, err := range checks {
+		if !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s with gate down = %v, want ErrUnavailable", name, err)
+		}
+	}
+
+	down = false
+	if err := s.Ping(ctx); err != nil {
+		t.Fatalf("Ping with gate up: %v", err)
+	}
+}
+
+func TestStoreListLimit(t *testing.T) {
+	ctx := context.Background()
+	s := openMemory(t)
+	total := listLimit + 25
+	for i := 0; i < total; i++ {
+		if _, err := s.Create(ctx, "task"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tasks, err := s.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != listLimit {
+		t.Fatalf("List returned %d, want %d", len(tasks), listLimit)
+	}
+	if first, last := tasks[0].ID, tasks[len(tasks)-1].ID; first != 26 || last != int64(total) {
+		t.Fatalf("List spans IDs %d..%d, want 26..%d (newest, oldest first)", first, last, total)
+	}
+}
+
+// With one pooled connection, a query issued while another still holds the
+// connection must wait, not deadlock.
+func TestStoreMemoryConcurrency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s := openMemory(t)
+	var wg sync.WaitGroup
+	errs := make(chan error, 100)
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if _, err := s.Create(ctx, "concurrent"); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := s.List(ctx); err != nil {
+					errs <- err
+					return
+				}
+				if err := s.Ping(ctx); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	open, _, err := s.Counts(ctx)
+	if err != nil || open != 100 {
+		t.Fatalf("Counts open = %d, %v; want 100", open, err)
+	}
+}
+
+// Two stores on one file stand in for two pods sharing a PVC.
+func TestStoreSharedFile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "todo.db")
+	stores := make([]*Store, 2)
+	for i := range stores {
+		s, err := OpenStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		stores[i] = s
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(stores))
+	for _, s := range stores {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- s.Seed(ctx, "demo")
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	created, err := stores[0].Create(ctx, "written by pod A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := stores[1].List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != len(demoTasks)+1 || tasks[len(tasks)-1].ID != created.ID {
+		t.Fatalf("pod B sees %d tasks, want %d including pod A's write", len(tasks), len(demoTasks)+1)
+	}
+}

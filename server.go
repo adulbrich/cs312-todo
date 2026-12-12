@@ -1,0 +1,498 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+//go:embed web/index.html
+var indexHTML string
+
+var indexTemplate = template.Must(template.New("index").Parse(indexHTML))
+
+const maxBodyBytes = 8 << 10
+
+// Server serves the page, the JSON API, probes, metrics and the opt-in
+// admin routes.
+type Server struct {
+	cfg          Config
+	store        *Store
+	faults       *Faults
+	metrics      *Metrics
+	logger       *slog.Logger
+	version      string
+	hostname     string
+	shuttingDown atomic.Bool
+}
+
+// NewServer wires the parts together.
+func NewServer(cfg Config, store *Store, faults *Faults, metrics *Metrics, logger *slog.Logger, version, hostname string) *Server {
+	return &Server{
+		cfg:      cfg,
+		store:    store,
+		faults:   faults,
+		metrics:  metrics,
+		logger:   logger,
+		version:  version,
+		hostname: hostname,
+	}
+}
+
+// Handler returns the routed, instrumented handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	app := func(h http.HandlerFunc) http.Handler { return s.faults.Inject(h) }
+
+	// App routes: faults apply here and nowhere else.
+	mux.Handle("GET /{$}", app(s.handleIndex))
+	mux.Handle("POST /tasks", app(s.handleFormCreate))
+	mux.Handle("POST /tasks/{id}/done", app(s.handleFormDone))
+	mux.Handle("POST /tasks/{id}/delete", app(s.handleFormDelete))
+	mux.Handle("GET /api/tasks", app(s.handleAPIList))
+	mux.Handle("POST /api/tasks", app(s.handleAPICreate))
+	mux.Handle("GET /api/tasks/{id}", app(s.handleAPIGet))
+	mux.Handle("PATCH /api/tasks/{id}", app(s.handleAPIPatch))
+	mux.Handle("DELETE /api/tasks/{id}", app(s.handleAPIDelete))
+
+	// Operational routes.
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	mux.Handle("GET /metrics", s.metrics.Handler())
+
+	// Admin routes exist only when enabled; otherwise they are plain 404s.
+	if s.cfg.AllowReset {
+		mux.HandleFunc("POST /reset", s.handleReset)
+	}
+	if s.cfg.AllowFaults {
+		mux.HandleFunc("GET /faults", s.handleGetFaults)
+		mux.HandleFunc("POST /faults", s.handlePostFaults)
+	}
+
+	return s.observe(mux)
+}
+
+// BeginShutdown makes /readyz fail so load balancers stop sending traffic.
+func (s *Server) BeginShutdown() { s.shuttingDown.Store(true) }
+
+// ---- Page and form handlers ----
+
+type pageData struct {
+	Title    string
+	Version  string
+	Badge    string
+	Hostname string
+	Accent   template.CSS
+	Tasks    []Task
+	Open     int
+	Done     int
+}
+
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	tasks, err := s.store.List(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	data := pageData{
+		Title:    s.cfg.Title,
+		Version:  s.version,
+		Badge:    badgeFor(s.version),
+		Hostname: s.hostname,
+		Accent:   template.CSS(accentFor(s.version)), // from a fixed palette
+		Tasks:    tasks,
+	}
+	for _, t := range tasks {
+		if t.Done {
+			data.Done++
+		} else {
+			data.Open++
+		}
+	}
+	var buf bytes.Buffer
+	if err := indexTemplate.Execute(&buf, data); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write(buf.Bytes())
+}
+
+func (s *Server) handleFormCreate(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid form")
+		return
+	}
+	if _, err := s.store.Create(r.Context(), r.PostFormValue("title")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleFormDone(w http.ResponseWriter, r *http.Request) {
+	id, ok := taskID(r)
+	if !ok {
+		s.fail(w, r, ErrNotFound)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid form")
+		return
+	}
+	if _, err := s.store.SetDone(r.Context(), id, r.PostFormValue("done") == "true"); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleFormDelete(w http.ResponseWriter, r *http.Request) {
+	id, ok := taskID(r)
+	if !ok {
+		s.fail(w, r, ErrNotFound)
+		return
+	}
+	if err := s.store.Delete(r.Context(), id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ---- JSON API ----
+
+func (s *Server) handleAPIList(w http.ResponseWriter, r *http.Request) {
+	tasks, err := s.store.List(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (s *Server) handleAPICreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Title *string `json:"title"`
+	}
+	if err := decodeJSON(w, r, &body, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Title == nil {
+		writeError(w, r, http.StatusBadRequest, "title is required")
+		return
+	}
+	t, err := s.store.Create(r.Context(), *body.Title)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/api/tasks/"+strconv.FormatInt(t.ID, 10))
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (s *Server) handleAPIGet(w http.ResponseWriter, r *http.Request) {
+	id, ok := taskID(r)
+	if !ok {
+		s.fail(w, r, ErrNotFound)
+		return
+	}
+	t, err := s.store.Get(r.Context(), id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleAPIPatch(w http.ResponseWriter, r *http.Request) {
+	id, ok := taskID(r)
+	if !ok {
+		s.fail(w, r, ErrNotFound)
+		return
+	}
+	var body struct {
+		Done *bool `json:"done"`
+	}
+	if err := decodeJSON(w, r, &body, false); err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Done == nil {
+		writeError(w, r, http.StatusBadRequest, "done is required")
+		return
+	}
+	t, err := s.store.SetDone(r.Context(), id, *body.Done)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleAPIDelete(w http.ResponseWriter, r *http.Request) {
+	id, ok := taskID(r)
+	if !ok {
+		s.fail(w, r, ErrNotFound)
+		return
+	}
+	if err := s.store.Delete(r.Context(), id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ---- Probes ----
+
+// handleHealthz is liveness: the process is up and serving HTTP. It never
+// touches the database, so a database outage cannot get the pod restarted.
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	io.WriteString(w, "ok\n")
+}
+
+// handleReadyz is readiness: it runs a real query, so it fails when the
+// database is unusable, whether broken for real or by the db_down fault.
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s.shuttingDown.Load() {
+		writeError(w, r, http.StatusServiceUnavailable, "shutting down")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if err := s.store.Ping(ctx); err != nil {
+		writeError(w, r, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	io.WriteString(w, "ok\n")
+}
+
+// ---- Admin routes ----
+
+func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
+	tasks, err := s.store.Reset(r.Context(), s.cfg.Seed)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	s.logger.Info("database reset", "request_id", requestIDFrom(r.Context()), "tasks", len(tasks))
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (s *Server) handleGetFaults(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.faults.Get())
+}
+
+func (s *Server) handlePostFaults(w http.ResponseWriter, r *http.Request) {
+	var patch faultPatch
+	if err := decodeJSON(w, r, &patch, true); err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	next, err := patch.apply(s.faults.Get())
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.faults.Set(next)
+	// Debug only: at the default level, faults show up as symptoms, not as
+	// a log line that names the cause.
+	s.logger.Debug("faults updated", "request_id", requestIDFrom(r.Context()), "faults", next)
+	writeJSON(w, http.StatusOK, next)
+}
+
+// ---- Helpers ----
+
+// fail maps store errors to status codes.
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeError(w, r, http.StatusNotFound, "task not found")
+	case errors.Is(err, ErrInvalidTitle):
+		writeError(w, r, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrUnavailable):
+		s.logger.Error("database error", "request_id", requestIDFrom(r.Context()), "error", err.Error())
+		writeError(w, r, http.StatusServiceUnavailable, "database unavailable")
+	default:
+		s.logger.Error("internal error", "request_id", requestIDFrom(r.Context()), "error", err.Error())
+		writeError(w, r, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func taskID(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, strict bool) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(dst); err != nil {
+		return errors.New("invalid JSON body: " + err.Error())
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+// writeError answers JSON on API and admin routes and plain text elsewhere.
+func writeError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	p := r.URL.Path
+	if strings.HasPrefix(p, "/api/") || p == "/reset" || p == "/faults" {
+		writeJSON(w, status, map[string]string{"error": msg})
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(status)
+	io.WriteString(w, msg+"\n")
+}
+
+// ---- Request IDs, headers, logs and metrics ----
+
+type requestIDKey struct{}
+
+func requestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+// requestID keeps a well-formed incoming X-Request-ID (nginx's $request_id,
+// a UUID) so proxy and app logs correlate, and makes one up otherwise.
+func requestID(incoming string) string {
+	if n := len(incoming); n > 0 && n <= 128 && strings.Trim(incoming,
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:") == "" {
+		return incoming
+	}
+	b := make([]byte, 16)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// routeLabel turns the matched pattern ("GET /api/tasks/{id}") into the
+// metric label ("/api/tasks/{id}"), keeping one series per route rather
+// than one per URL.
+func routeLabel(pattern string) string {
+	if pattern == "" {
+		return "unmatched"
+	}
+	_, path, found := strings.Cut(pattern, " ")
+	if !found {
+		path = pattern
+	}
+	if path == "/{$}" {
+		return "/"
+	}
+	return path
+}
+
+type recorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+}
+
+func (rec *recorder) WriteHeader(code int) {
+	if rec.status == 0 {
+		rec.status = code
+	}
+	rec.ResponseWriter.WriteHeader(code)
+}
+
+func (rec *recorder) Write(b []byte) (int, error) {
+	if rec.status == 0 {
+		rec.status = http.StatusOK
+	}
+	n, err := rec.ResponseWriter.Write(b)
+	rec.bytes += n
+	return n, err
+}
+
+func (rec *recorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
+
+// observe sets the identifying headers, then logs and measures every request
+// after the mux has matched it. Fault latency happens inside, so it counts.
+func (s *Server) observe(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		id := requestID(r.Header.Get("X-Request-ID"))
+		h := w.Header()
+		h.Set("X-Request-ID", id)
+		h.Set("X-App-Version", s.version)
+		h.Set("X-Hostname", s.hostname)
+
+		rec := &recorder{ResponseWriter: w}
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
+		next.ServeHTTP(rec, r) // the mux sets r.Pattern on this request
+
+		elapsed := time.Since(start)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+			if r.Context().Err() != nil {
+				status = 499 // client closed the request before a response
+			}
+		}
+		route := routeLabel(r.Pattern)
+
+		level := slog.LevelInfo
+		switch route {
+		case "/healthz", "/readyz", "/metrics":
+			// Probes and scrapes arrive every few seconds; show them only
+			// when they fail or when LOG_LEVEL=debug.
+			level = slog.LevelDebug
+			if status >= 400 {
+				level = slog.LevelWarn
+			}
+		case "/faults":
+			level = slog.LevelDebug
+		default:
+			if status >= 500 {
+				level = slog.LevelError
+			}
+		}
+		if route != "/faults" {
+			s.metrics.Observe(r.Method, route, status, elapsed)
+		}
+
+		remote := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(remote); err == nil {
+			remote = host
+		}
+		attrs := []slog.Attr{
+			slog.String("request_id", id),
+			slog.String("method", r.Method),
+			slog.String("path", r.URL.Path),
+			slog.Int("http_status", status),
+			slog.Float64("duration_ms", durationMS(elapsed)),
+			slog.Int("bytes", rec.bytes),
+			slog.String("remote_ip", remote),
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			attrs = append(attrs, slog.String("forwarded_for", xff))
+		}
+		attrs = append(attrs, slog.String("user_agent", r.UserAgent()))
+		s.logger.LogAttrs(context.Background(), level, "request", attrs...)
+	})
+}
