@@ -1,0 +1,40 @@
+# cs312-todo behind nginx, each in its own container.
+#
+#   docker compose up -d
+#   curl -i http://localhost:8080/
+#
+# Only nginx publishes a port; the app is reachable from nginx by its
+# service name (app) on the Compose network, not from the host.
+
+services:
+  app:
+    image: ghcr.io/adulbrich/cs312-todo:v1
+    environment:
+      SEED: demo          # sample tasks when the database is empty
+      ALLOW_RESET: "true" # POST /reset restores the sample tasks
+      # DB_PATH: ":memory:" # throwaway data instead of the volume below
+      # FAULT_LATENCY: 400ms
+      # FAULT_LATENCY_RATE: "0.05"
+      # FAULT_ERROR_RATE: "0.02"
+    volumes:
+      - todo-data:/data
+    healthcheck:
+      # The image has no shell or curl, so the binary checks itself.
+      test: ["CMD", "/todo", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  proxy:
+    image: nginx:1.30-alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  todo-data:

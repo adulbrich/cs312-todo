@@ -1,0 +1,14 @@
+# Storage for the SQLite file. No storageClassName, so the cluster's default
+# class provisions it: "standard" on minikube, "local-path" on k3s.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cs312-todo-data
+  labels:
+    app.kubernetes.io/name: cs312-todo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
