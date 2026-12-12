@@ -1,0 +1,21 @@
+# No ingressClassName: the cluster's default ingress controller picks this up.
+#   k3s:      Traefik, installed and set as default out of the box
+#   minikube: run `minikube addons enable ingress` (or the traefik addon),
+#             then `minikube tunnel` to reach it on localhost
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cs312-todo
+  labels:
+    app.kubernetes.io/name: cs312-todo
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cs312-todo
+                port:
+                  name: http

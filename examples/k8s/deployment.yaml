@@ -1,0 +1,99 @@
+# Two replicas sharing one SQLite file on the PVC.
+#
+# This works on a single-node cluster (minikube, or k3s on one machine):
+# ReadWriteOnce means "one node", so every pod on that node can mount the
+# volume, and SQLite coordinates several processes on a local filesystem.
+# On a multi-node cluster, a pod scheduled on a second node fails to start
+# with a Multi-Attach error; use replicas: 1 there, or a database server.
+#
+# For stateless replicas instead (each pod with its own throwaway data),
+# set DB_PATH=":memory:" and remove the volume: every pod then starts from
+# the same SEED=demo tasks, but a task created on one pod is not on another.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cs312-todo
+  labels:
+    app.kubernetes.io/name: cs312-todo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cs312-todo
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0 # never drop below 2 ready pods during a rollout
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cs312-todo
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532 # lets the nonroot user write the volume
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: ghcr.io/adulbrich/cs312-todo:v1
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # DB_PATH defaults to /data/todo.db in the image: the PVC below.
+            - name: SEED
+              value: demo
+            - name: ALLOW_RESET
+              value: "true"
+            - name: ALLOW_FAULTS
+              value: "true"
+            # - name: TITLE
+            #   value: "abc123's tasks"
+          readinessProbe: # runs a database query: fails when the DB is unusable
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe: # never touches the DB, so a DB outage causes no restarts
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            # Keep serving for a few seconds after the pod starts terminating,
+            # while the Service and ingress stop routing to it; only then does
+            # the app get SIGTERM. Without this, a rollout drops a few requests.
+            preStop:
+              sleep:
+                seconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: cs312-todo-data

@@ -1,0 +1,8 @@
+# Local databases (the bare binary defaults to ./todo.db)
+*.db
+*.db-wal
+*.db-shm
+
+# Build output
+/todo
+/dist/

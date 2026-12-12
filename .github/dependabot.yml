@@ -1,0 +1,32 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Base images in the Dockerfile.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  # nginx in the Compose example. The app's own image stays pinned at v1 on
+  # purpose; rollout activities move between versions themselves.
+  - package-ecosystem: docker-compose
+    directory: /examples/compose
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "*cs312-todo"
