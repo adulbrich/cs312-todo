@@ -77,7 +77,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		switch {
 		case err != nil:
 			fail("FAULT_LATENCY", v, "want a duration such as 400ms")
-		case d < 0 || d > maxFaultLatency:
+		case !validLatency(d):
 			fail("FAULT_LATENCY", v, "want a duration from 0s to "+maxFaultLatency.String())
 		default:
 			cfg.Faults.Latency = d

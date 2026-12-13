@@ -167,12 +167,22 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
+// querier is what the read queries need, from either *sql.DB or *sql.Tx.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // List returns the newest listLimit tasks, oldest first.
 func (s *Store) List(ctx context.Context) ([]Task, error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	return listTasks(ctx, s.db)
+}
+
+func listTasks(ctx context.Context, q querier) ([]Task, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT id, title, done, created_at FROM (
 			SELECT id, title, done, created_at FROM tasks ORDER BY id DESC LIMIT ?
 		) ORDER BY id`, listLimit)
@@ -248,12 +258,39 @@ func (s *Store) Delete(ctx context.Context, id int64) error {
 	return nil
 }
 
-// Counts returns how many tasks are open and done, for the todo_tasks gauge.
+// ListAndCounts returns List and Counts from one snapshot of the database, so
+// the page's summary always matches the tasks it shows.
+func (s *Store) ListAndCounts(ctx context.Context) (tasks []Task, open, done int, err error) {
+	if err := s.check(); err != nil {
+		return nil, 0, 0, err
+	}
+	// ReadOnly makes the driver send a plain BEGIN instead of the BEGIN
+	// IMMEDIATE that _txlock asks for, so the page never waits for the write
+	// lock. In WAL mode the first read fixes the snapshot both queries see.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, 0, unavailable(err)
+	}
+	defer tx.Rollback()
+	if tasks, err = listTasks(ctx, tx); err != nil {
+		return nil, 0, 0, err
+	}
+	if open, done, err = countTasks(ctx, tx); err != nil {
+		return nil, 0, 0, err
+	}
+	return tasks, open, done, nil
+}
+
+// Counts returns how many tasks are open and done.
 func (s *Store) Counts(ctx context.Context) (open, done int, err error) {
 	if err := s.check(); err != nil {
 		return 0, 0, err
 	}
-	err = s.db.QueryRowContext(ctx,
+	return countTasks(ctx, s.db)
+}
+
+func countTasks(ctx context.Context, q querier) (open, done int, err error) {
+	err = q.QueryRowContext(ctx,
 		`SELECT coalesce(sum(done = 0), 0), coalesce(sum(done = 1), 0) FROM tasks`).Scan(&open, &done)
 	if err != nil {
 		return 0, 0, unavailable(err)
@@ -282,10 +319,10 @@ func (s *Store) Seed(ctx context.Context, name string) error {
 	if exists {
 		return nil
 	}
-	// Restart IDs at 1, as Reset does, so restarting into the seed and
-	// POST /reset give the same next ID even after every task was deleted.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`); err != nil {
-		return unavailable(err)
+	// Restart IDs as Reset does, so restarting into the seed and POST /reset
+	// give the same next ID even after every task was deleted.
+	if err := restartIDs(ctx, tx); err != nil {
+		return err
 	}
 	if err := insertDemo(ctx, tx); err != nil {
 		return err
@@ -310,8 +347,8 @@ func (s *Store) Reset(ctx context.Context, seed string) ([]Task, error) {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks`); err != nil {
 		return nil, unavailable(err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`); err != nil {
-		return nil, unavailable(err)
+	if err := restartIDs(ctx, tx); err != nil {
+		return nil, err
 	}
 	if seed != "" {
 		if err := insertDemo(ctx, tx); err != nil {
@@ -322,6 +359,15 @@ func (s *Store) Reset(ctx context.Context, seed string) ([]Task, error) {
 		return nil, unavailable(err)
 	}
 	return s.List(ctx)
+}
+
+// restartIDs drops the AUTOINCREMENT high-water mark, so new IDs continue
+// from the tasks in the table, not from tasks deleted earlier.
+func restartIDs(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`); err != nil {
+		return unavailable(err)
+	}
+	return nil
 }
 
 func insertDemo(ctx context.Context, tx *sql.Tx) error {

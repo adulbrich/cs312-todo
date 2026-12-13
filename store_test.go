@@ -272,6 +272,53 @@ func TestStoreSharedFile(t *testing.T) {
 	}
 }
 
+// The page shows the task list and a summary of counts. Read with two separate
+// queries, a write landing between them made the two disagree.
+func TestListAndCountsShareASnapshot(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "todo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	stop := make(chan struct{})
+	writer := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				writer <- nil
+				return
+			default:
+			}
+			task, err := s.Create(ctx, "churn")
+			if err == nil {
+				err = s.Delete(ctx, task.ID)
+			}
+			if err != nil {
+				writer <- err
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		if err := <-writer; err != nil {
+			t.Errorf("writer: %v", err)
+		}
+	}()
+
+	for range 1000 {
+		tasks, open, done, err := s.ListAndCounts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tasks) != open+done {
+			t.Fatalf("the list has %d tasks but the counts say %d open and %d done", len(tasks), open, done)
+		}
+	}
+}
+
 // The image runs as UID 65532, so a bind-mounted host directory is often not
 // writable. SQLite's own message ("unable to open database file") does not
 // say why; the error should name the directory and the UID.

@@ -28,10 +28,13 @@ type FaultSettings struct {
 // round so NaN, which fails every comparison, is rejected too.
 func validRate(f float64) bool { return f >= 0 && f <= 1 }
 
+// validLatency reports whether d is from 0 to maxFaultLatency.
+func validLatency(d time.Duration) bool { return d >= 0 && d <= maxFaultLatency }
+
 // Validate checks the ranges.
 func (s FaultSettings) Validate() error {
 	var errs []error
-	if s.Latency < 0 || s.Latency > maxFaultLatency {
+	if !validLatency(s.Latency) {
 		errs = append(errs, fmt.Errorf("latency %s: want 0 to %s", s.Latency, maxFaultLatency))
 	}
 	if !validRate(s.LatencyRate) {

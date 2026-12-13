@@ -97,13 +97,8 @@ type pageData struct {
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.store.List(r.Context())
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	// Count every task, not only the newest ones the list shows.
-	open, done, err := s.store.Counts(r.Context())
+	// The counts cover every task, not only the newest ones the list shows.
+	tasks, open, done, err := s.store.ListAndCounts(r.Context())
 	if err != nil {
 		s.fail(w, r, err)
 		return

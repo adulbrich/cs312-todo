@@ -118,8 +118,12 @@ curl -s -X POST localhost:8080/faults -d '{"latency": "0s", "error_rate": 0, "db
 ```
 
 - Requests to `/healthz`, `/readyz` and `/metrics` log at `debug` when they succeed and at `warn` when they fail.
-- `5xx` responses log at `error`, and a failed database call on an app route adds a line with the cause. A request whose client gave up logs as `499`, not as a database error.
+- `5xx` responses log at `error`, and a failed database call on an app route or `POST /reset` adds a `database error` line with the cause. A request whose client gave up logs as `499`, not as a database error.
 - An incoming `X-Request-ID` (for example nginx's `$request_id`) is kept, so proxy and app log lines can be matched; otherwise the app generates one.
+
+## Shutdown
+
+On `SIGTERM` or `Ctrl-C` the app stops taking new connections and lets open requests finish for up to 8 seconds, then exits `0`, inside the 10 seconds `docker stop` waits. A second `Ctrl-C` exits at once.
 
 ## Versions
 
@@ -132,8 +136,6 @@ while true; do curl -s -o /dev/null -D - localhost:8080/ | grep -i -E 'x-app-ver
 ```
 
 Builds of `main` are tagged `main` and `sha-<commit>` and show a gray `main-<commit>` badge.
-
-On `SIGTERM` or `Ctrl-C` the app stops taking new connections and lets open requests finish for up to 8 seconds, then exits `0`, inside the 10 seconds `docker stop` waits. A second `Ctrl-C` exits at once.
 
 ## Examples
 
@@ -151,7 +153,7 @@ docker compose logs proxy app
 docker compose down -v
 ```
 
-`--wait` returns once both containers pass their healthchecks, so the first request does not race nginx starting. The app image has no shell or curl, so its healthcheck runs `/todo healthcheck`, which exits `0` when `/healthz` answers `200`; nginx's healthcheck fetches `/healthz` through the proxy.
+`--wait` returns once both containers pass their healthchecks, so the first request does not race nginx starting. While a container starts, its healthcheck runs every second (`start_interval`, Docker Engine 25 or later), so this takes a few seconds. The app image has no shell or curl, so its healthcheck runs `/todo healthcheck`, which exits `0` when `/healthz` answers `200`; nginx's healthcheck fetches `/healthz` through the proxy.
 
 ### Kubernetes: minikube and k3s
 
@@ -167,13 +169,14 @@ kubectl rollout status deployment/cs312-todo
 - **Graceful rollouts.** A `preStop` sleep (Kubernetes 1.30 or later) keeps a terminating pod serving for 5 seconds while the Service and ingress stop routing to it. Under steady traffic, a rollout without it dropped a couple of requests; with it, none.
 - **Single node only, as written.** The two replicas share one SQLite file, which works because a ReadWriteOnce volume can be mounted by every pod on the same node. On a multi-node cluster, use `replicas: 1`. The comment at the top of [`deployment.yaml`](examples/k8s/deployment.yaml) also shows the stateless variant.
 
-Roll out v2 and watch the color change. In a second terminal, watch through the ingress: `localhost` on minikube with the tunnel running, the node's IP on k3s.
+Roll out v2 and watch the color change. In a second terminal, watch through the ingress, not `kubectl port-forward`, which attaches to one pod and disconnects when the rollout replaces it. Set `HOST` to `localhost` on minikube with the tunnel running, or to the node's IP on k3s:
 
 ```bash
-while true; do curl -s -o /dev/null -D - localhost/ | grep -i -E 'x-app-version|x-hostname'; sleep 0.5; done
+HOST=localhost
+while true; do curl -s -o /dev/null -D - "$HOST/" | grep -i -E 'x-app-version|x-hostname'; sleep 0.5; done
 ```
 
-Watch through the ingress, not `kubectl port-forward`: a port-forward attaches to one pod and disconnects when the rollout replaces it. With no ingress, watch from inside the cluster instead:
+With no ingress, watch from inside the cluster instead:
 
 ```bash
 kubectl run watch --rm -it --restart=Never --image=curlimages/curl -- sh -c 'while true; do curl -s -o /dev/null -D - http://cs312-todo/ | grep -i x-app-version; sleep 0.5; done'
@@ -194,7 +197,7 @@ Take one pod's database down and watch it leave the endpoints without restarting
 POD=$(kubectl get pods -l app.kubernetes.io/name=cs312-todo -o name | head -1)
 kubectl port-forward "$POD" 8081:8080 &
 PF=$!
-sleep 1
+until curl -s -o /dev/null localhost:8081/healthz; do sleep 0.2; done
 curl -s -X POST localhost:8081/faults -d '{"db_down": true}'
 ```
 
