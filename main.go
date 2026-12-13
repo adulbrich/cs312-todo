@@ -82,10 +82,13 @@ func run() error {
 	)
 	logger.Debug("initial faults", "faults", cfg.Faults)
 
-	// 8 seconds fits inside the 10 that docker stop and Compose wait before
-	// SIGKILL, so the app exits on its own even with a request stuck open.
-	return serve(ctx, stop, httpServer, ln, logger, 8*time.Second)
+	return serve(ctx, stop, httpServer, ln, logger, shutdownGrace)
 }
+
+// shutdownGrace is how long open requests get to finish after SIGTERM or
+// Ctrl-C. It fits inside the 10 seconds that docker stop and Compose wait
+// before SIGKILL, so the app exits on its own even with a request stuck open.
+const shutdownGrace = 8 * time.Second
 
 // serve runs the server until ctx ends (SIGINT or SIGTERM), then lets open
 // requests finish for up to grace. A second signal during that wait stops the

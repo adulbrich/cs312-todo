@@ -111,7 +111,7 @@ func OpenStore(path string) (*Store, error) {
 	}
 	if err != nil {
 		db.Close()
-		if !memory && (sqliteCode(err) == sqlite3.SQLITE_CANTOPEN || sqliteCode(err) == sqlite3.SQLITE_READONLY) {
+		if !memory && isUnwritable(err) {
 			// SQLite does not say why. In the image the usual cause is a
 			// bind-mounted host directory that UID 65532 cannot write.
 			err = fmt.Errorf("%w: the directory %s must exist, and uid %d must be able to write to it and to the database files in it",
@@ -132,6 +132,16 @@ func sqliteCode(err error) int {
 }
 
 func isBusy(err error) bool { return sqliteCode(err) == sqlite3.SQLITE_BUSY }
+
+// isUnwritable reports whether SQLite could not open or could not write the
+// database file.
+func isUnwritable(err error) bool {
+	switch sqliteCode(err) {
+	case sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY:
+		return true
+	}
+	return false
+}
 
 // SetGate installs the check that simulates an unreachable database.
 func (s *Store) SetGate(down func() bool) { s.down = down }
@@ -355,10 +365,17 @@ func (s *Store) Reset(ctx context.Context, seed string) ([]Task, error) {
 			return nil, err
 		}
 	}
+	// List before committing. Listing after it used the request context, so a
+	// client that hung up in between left the tasks wiped but the request
+	// logged as a 499, with no "database reset" line.
+	tasks, err := listTasks(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, unavailable(err)
 	}
-	return s.List(ctx)
+	return tasks, nil
 }
 
 // restartIDs drops the AUTOINCREMENT high-water mark, so new IDs continue

@@ -22,6 +22,18 @@ func openMemory(t *testing.T) *Store {
 	return s
 }
 
+// openFile opens a fresh database file, which uses WAL and a pool of
+// connections like the image does.
+func openFile(t *testing.T) *Store {
+	t.Helper()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "todo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
 func sameTask(a, b Task) bool {
 	return a.ID == b.ID && a.Title == b.Title && a.Done == b.Done && a.CreatedAt.Equal(b.CreatedAt)
 }
@@ -275,11 +287,7 @@ func TestStoreSharedFile(t *testing.T) {
 // The page shows the task list and a summary of counts. Read with two separate
 // queries, a write landing between them made the two disagree.
 func TestListAndCountsShareASnapshot(t *testing.T) {
-	s, err := OpenStore(filepath.Join(t.TempDir(), "todo.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := openFile(t)
 	ctx := context.Background()
 	stop := make(chan struct{})
 	writer := make(chan error, 1)
@@ -366,11 +374,7 @@ func TestOpenStoreExplainsUnwritableLocation(t *testing.T) {
 }
 
 func TestFileStoreSettings(t *testing.T) {
-	s, err := OpenStore(filepath.Join(t.TempDir(), "todo.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := openFile(t)
 	var mode string
 	if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
 		t.Fatalf("journal_mode = %q, %v; want wal", mode, err)

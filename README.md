@@ -143,7 +143,7 @@ The examples turn on `ALLOW_RESET`, and the Kubernetes one also `ALLOW_FAULTS`, 
 
 ### Docker Compose: nginx in front
 
-[`examples/compose`](examples/compose) runs the app behind nginx in a separate container. nginx waits for the app's healthcheck, passes `X-Forwarded-For` and `X-Request-ID`, and logs the request ID and upstream timing.
+[`examples/compose`](examples/compose) runs the app behind nginx in a separate container. nginx waits for the app's healthcheck, passes `X-Forwarded-For` and `X-Request-ID`, and logs the request ID and upstream timing for every request except `/healthz`.
 
 ```bash
 cd examples/compose
@@ -153,7 +153,7 @@ docker compose logs proxy app
 docker compose down -v
 ```
 
-`--wait` returns once both containers pass their healthchecks, so the first request does not race nginx starting. While a container starts, its healthcheck runs every second (`start_interval`, Docker Engine 25 or later), so this takes a few seconds. The app image has no shell or curl, so its healthcheck runs `/todo healthcheck`, which exits `0` when `/healthz` answers `200`; nginx's healthcheck fetches `/healthz` through the proxy.
+`--wait` returns once both containers pass their healthchecks, so the first request does not race nginx starting. The example needs Docker Engine 25 or later for `start_interval`, which runs each healthcheck every second while its container starts, so this takes a few seconds. The app image has no shell or curl, so its healthcheck runs `/todo healthcheck`, which exits `0` when `/healthz` answers `200`; nginx's healthcheck fetches `/healthz` through the proxy.
 
 ### Kubernetes: minikube and k3s
 
