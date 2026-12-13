@@ -27,6 +27,24 @@ func TestConfigDefaults(t *testing.T) {
 	}
 }
 
+// A ConfigMap value written as a YAML block (message: |) ends in a newline,
+// which would split the page's <h1> across two lines.
+func TestConfigTrimsTitle(t *testing.T) {
+	for in, want := range map[string]string{
+		"abc123's tasks\n": "abc123's tasks",
+		"  ops tasks  ":    "ops tasks",
+		" \n":              "cs312-todo",
+	} {
+		cfg, err := LoadConfig(env(map[string]string{"TITLE": in}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Title != want {
+			t.Errorf("TITLE=%q gives title %q, want %q", in, cfg.Title, want)
+		}
+	}
+}
+
 func TestConfigParsesEverything(t *testing.T) {
 	cfg, err := LoadConfig(env(map[string]string{
 		"PORT": "9090", "DB_PATH": ":memory:", "SEED": "demo", "TITLE": "ops tasks",

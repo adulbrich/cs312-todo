@@ -31,7 +31,7 @@ Open <http://localhost:8080>. Add `-e SEED=demo` to start with five sample tasks
 | `FAULT_LATENCY_RATE` | `1` | Fraction of app requests that get the delay, `0` to `1`. |
 | `FAULT_ERROR_RATE` | `0` | Fraction of app requests answered with `500`, `0` to `1`. |
 | `FAULT_DB_DOWN` | `false` | Every database call fails: app routes and `/readyz` return `503`. |
-| `TITLE` | `cs312-todo` | Page heading, e.g. `abc123's tasks` for checks that grep for an ONID. |
+| `TITLE` | `cs312-todo` | Page heading, e.g. `abc123's tasks` for checks that grep for an ONID. Surrounding whitespace is trimmed. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 
 Invalid values stop the app at startup with a message naming each bad variable.
@@ -74,7 +74,7 @@ curl -s -X DELETE localhost:8080/api/tasks/1
 
 - **Throwaway.** `DB_PATH=:memory:` keeps everything in the process. Pair it with `SEED=demo` for stateless replicas that all start from the same tasks.
 
-The app runs as UID 65532. A named volume or a Kubernetes PVC (with `fsGroup`, as in the example) is writable out of the box. A bind mount of a host directory on Linux needs that directory to be writable by UID 65532.
+The app runs as UID 65532. A named volume or a Kubernetes PVC (with `fsGroup`, as in the example) is writable out of the box. A bind mount of a host directory on Linux needs that directory to be writable by UID 65532; if it is not, the app exits with an error that names the directory and the UID.
 
 ## Seed and reset
 

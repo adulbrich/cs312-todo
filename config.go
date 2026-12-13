@@ -45,7 +45,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if v := getenv("DB_PATH"); v != "" {
 		cfg.DBPath = v
 	}
-	if v := getenv("TITLE"); v != "" {
+	// Trimmed because a ConfigMap value written as a YAML block ends in "\n".
+	if v := strings.TrimSpace(getenv("TITLE")); v != "" {
 		cfg.Title = v
 	}
 	switch v := getenv("SEED"); v {

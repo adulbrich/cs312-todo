@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -267,6 +269,52 @@ func TestStoreSharedFile(t *testing.T) {
 	}
 	if len(tasks) != len(demoTasks)+1 || tasks[len(tasks)-1].ID != created.ID {
 		t.Fatalf("pod B sees %d tasks, want %d including pod A's write", len(tasks), len(demoTasks)+1)
+	}
+}
+
+// The image runs as UID 65532, so a bind-mounted host directory is often not
+// writable. SQLite's own message ("unable to open database file") does not
+// say why; the error should name the directory and the UID.
+func TestOpenStoreExplainsUnwritableLocation(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write anywhere")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	readonly := filepath.Join(dir, "readonly")
+	if err := os.Mkdir(readonly, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := OpenStore(filepath.Join(readonly, "todo.db")); err != nil {
+		t.Fatal(err)
+	} else {
+		s.Close()
+	}
+	for _, name := range []string{"todo.db", "todo.db-wal", "todo.db-shm"} {
+		os.Chmod(filepath.Join(readonly, name), 0o444)
+	}
+	t.Cleanup(func() { os.Chmod(readonly, 0o755) })
+	os.Chmod(readonly, 0o555)
+
+	uid := fmt.Sprintf("uid %d", os.Getuid())
+	for _, path := range []string{
+		filepath.Join(dir, "missing", "todo.db"),
+		filepath.Join(locked, "todo.db"),
+		filepath.Join(readonly, "todo.db"),
+	} {
+		s, err := OpenStore(path)
+		if err == nil {
+			s.Close()
+			t.Errorf("OpenStore(%s) succeeded, want an error", path)
+			continue
+		}
+		if msg := err.Error(); !strings.Contains(msg, filepath.Dir(path)) || !strings.Contains(msg, uid) {
+			t.Errorf("OpenStore(%s) error %q does not name the directory and %s", path, msg, uid)
+		}
 	}
 }
 

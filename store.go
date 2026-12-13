@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -109,15 +111,27 @@ func OpenStore(path string) (*Store, error) {
 	}
 	if err != nil {
 		db.Close()
+		if !memory && (sqliteCode(err) == sqlite3.SQLITE_CANTOPEN || sqliteCode(err) == sqlite3.SQLITE_READONLY) {
+			// SQLite does not say why. In the image the usual cause is a
+			// bind-mounted host directory that UID 65532 cannot write.
+			err = fmt.Errorf("%w: the directory %s must exist, and uid %d must be able to write to it and to the database files in it",
+				err, filepath.Dir(path), os.Getuid())
+		}
 		return nil, err
 	}
 	return &Store{db: db}, nil
 }
 
-func isBusy(err error) bool {
+// sqliteCode returns the primary result code of a SQLite error, or 0.
+func sqliteCode(err error) int {
 	var e *sqlite.Error
-	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_BUSY
+	if !errors.As(err, &e) {
+		return 0
+	}
+	return e.Code() & 0xff
 }
+
+func isBusy(err error) bool { return sqliteCode(err) == sqlite3.SQLITE_BUSY }
 
 // SetGate installs the check that simulates an unreachable database.
 func (s *Store) SetGate(down func() bool) { s.down = down }
