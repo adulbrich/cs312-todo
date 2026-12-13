@@ -365,9 +365,8 @@ func (s *Store) Reset(ctx context.Context, seed string) ([]Task, error) {
 			return nil, err
 		}
 	}
-	// List before committing. Listing after it used the request context, so a
-	// client that hung up in between left the tasks wiped but the request
-	// logged as a 499, with no "database reset" line.
+	// List inside the transaction, so nothing after the commit can fail: once
+	// the wipe is committed, the handler has the result and logs the reset.
 	tasks, err := listTasks(ctx, tx)
 	if err != nil {
 		return nil, err

@@ -21,11 +21,9 @@ services:
     healthcheck:
       # The image has no shell or curl, so the binary checks itself.
       test: ["CMD", "/todo", "healthcheck"]
-      interval: 10s
-      timeout: 3s
+      interval: 2s # short, so `docker compose up --wait` returns in seconds
+      timeout: 2s
       retries: 3
-      start_period: 5s
-      start_interval: 1s
 
   proxy:
     image: nginx:1.30-alpine
@@ -37,14 +35,12 @@ services:
       app:
         condition: service_healthy
     healthcheck:
-      # Through nginx to the app: healthy means a request gets all the way.
+      # Healthy means nginx can reach the app's /healthz.
       # `docker compose up -d --wait` returns once this passes.
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
-      interval: 10s
-      timeout: 3s
+      interval: 2s
+      timeout: 2s
       retries: 3
-      start_period: 5s
-      start_interval: 1s
 
 volumes:
   todo-data:
