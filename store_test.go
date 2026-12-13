@@ -269,3 +269,93 @@ func TestStoreSharedFile(t *testing.T) {
 		t.Fatalf("pod B sees %d tasks, want %d including pod A's write", len(tasks), len(demoTasks)+1)
 	}
 }
+
+func TestFileStoreSettings(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "todo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var mode string
+	if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("journal_mode = %q, %v; want wal", mode, err)
+	}
+	var timeout int
+	if err := s.db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil || timeout != 5000 {
+		t.Fatalf("busy_timeout = %d, %v; want 5000", timeout, err)
+	}
+}
+
+// Two pods starting together on a fresh file race to switch it to WAL. That
+// switch does not wait on busy_timeout, so the loser used to fail at startup.
+func TestConcurrentOpenOnFreshFile(t *testing.T) {
+	for run := range 100 {
+		path := filepath.Join(t.TempDir(), "todo.db")
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s, err := OpenStore(path)
+				if err == nil {
+					err = s.Seed(context.Background(), "demo")
+					s.Close()
+				}
+				errs[i] = err
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatalf("run %d: %v", run, err)
+			}
+		}
+	}
+}
+
+// Restarting into the seed must give the same next ID as POST /reset.
+func TestSeedAfterRestartMatchesReset(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "todo.db")
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Seed(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, "extra"); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _ := s.List(ctx)
+	for _, task := range tasks {
+		if err := s.Delete(ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+
+	s, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Seed(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	afterRestart, err := s.Create(ctx, "next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reset(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	afterReset, err := s.Create(ctx, "next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRestart.ID != afterReset.ID {
+		t.Fatalf("next ID after restart = %d, after reset = %d", afterRestart.ID, afterReset.ID)
+	}
+}

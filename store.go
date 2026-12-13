@@ -9,7 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite" // pure-Go SQLite driver, registered as "sqlite"
+	"modernc.org/sqlite" // pure-Go SQLite driver, registered as "sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
@@ -71,8 +72,9 @@ func OpenStore(path string) (*Store, error) {
 	if !memory {
 		// WAL lets readers run while a writer commits, busy_timeout makes a
 		// writer wait for the lock instead of failing at once (two pods can
-		// share one file on a single-node PVC), and txlock=immediate takes the
-		// write lock at BEGIN so concurrent transactions cannot deadlock.
+		// share one file on a single-node PVC; see the retry below for the
+		// first open), and txlock=immediate takes the write lock at BEGIN so
+		// concurrent transactions cannot deadlock.
 		// temp_store=memory keeps SQLite's scratch files off the root
 		// filesystem, which the Kubernetes example mounts read-only.
 		dsn = "file:" + path + "?_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate&_pragma=temp_store(memory)"
@@ -94,11 +96,27 @@ func OpenStore(path string) (*Store, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	// The first connection to a fresh file switches it to WAL. That switch
+	// needs an exclusive lock and does not wait on busy_timeout, so a second
+	// pod opening the same new file at that moment gets SQLITE_BUSY. Retry
+	// until the switch is done; after that, opens never contend this way.
+	for {
+		_, err = db.ExecContext(ctx, schema)
+		if !isBusy(err) || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &Store{db: db}, nil
+}
+
+func isBusy(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_BUSY
 }
 
 // SetGate installs the check that simulates an unreachable database.
@@ -249,6 +267,11 @@ func (s *Store) Seed(ctx context.Context, name string) error {
 	}
 	if exists {
 		return nil
+	}
+	// Restart IDs at 1, as Reset does, so restarting into the seed and
+	// POST /reset give the same next ID even after every task was deleted.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`); err != nil {
+		return unavailable(err)
 	}
 	if err := insertDemo(ctx, tx); err != nil {
 		return err

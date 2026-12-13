@@ -54,7 +54,7 @@ func TestConfigReportsEveryBadVariable(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	for _, name := range []string{"PORT", "SEED", "ALLOW_RESET", "FAULT_LATENCY", "error rate", "LOG_LEVEL"} {
+	for _, name := range []string{"PORT", "SEED", "ALLOW_RESET", "FAULT_LATENCY", "FAULT_ERROR_RATE", "LOG_LEVEL"} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error does not mention %s: %v", name, err)
 		}
@@ -77,6 +77,25 @@ func TestAccentByMajorVersion(t *testing.T) {
 		}
 		if got := badgeFor(v); got != want.badge {
 			t.Errorf("badgeFor(%q) = %s, want %s", v, got, want.badge)
+		}
+	}
+}
+
+// Out-of-range and non-numeric fault values must name the variable.
+func TestConfigRejectsBadFaultValues(t *testing.T) {
+	cases := []struct{ name, value string }{
+		{"FAULT_LATENCY", "2m"},
+		{"FAULT_LATENCY", "-1s"},
+		{"FAULT_LATENCY_RATE", "-1"},
+		{"FAULT_LATENCY_RATE", "NaN"},
+		{"FAULT_ERROR_RATE", "1.5"},
+		{"FAULT_ERROR_RATE", "NaN"},
+		{"FAULT_ERROR_RATE", "Inf"},
+	}
+	for _, c := range cases {
+		_, err := LoadConfig(env(map[string]string{c.name: c.value}))
+		if err == nil || !strings.Contains(err.Error(), c.name) {
+			t.Errorf("%s=%s: error = %v, want one naming %s", c.name, c.value, err, c.name)
 		}
 	}
 }
