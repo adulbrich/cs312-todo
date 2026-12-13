@@ -41,19 +41,19 @@ Invalid values stop the app at startup with a message naming each bad variable.
 | Method and path | Purpose |
 | --- | --- |
 | `GET /` | The page. |
-| `POST /tasks`, `POST /tasks/{id}/done`, `POST /tasks/{id}/delete` | Form actions; each redirects back to `/`. |
+| `POST /tasks`, `POST /tasks/{id}/done`, `POST /tasks/{id}/delete` | Form actions; each redirects back to `/`. `/done` takes `done=false` to reopen; without it the task is marked done. |
 | `GET /api/tasks` | List tasks (newest 200, oldest first). |
 | `POST /api/tasks` | Create: `{"title": "..."}` (1 to 200 characters). Returns `201`. |
 | `GET /api/tasks/{id}` | One task. |
 | `PATCH /api/tasks/{id}` | Complete or reopen: `{"done": true}`. |
 | `DELETE /api/tasks/{id}` | Delete. Returns `204`. |
 | `GET /healthz` | Liveness: `200` while the process serves HTTP. Never touches the database. |
-| `GET /readyz` | Readiness: `200` if a database query succeeds, else `503`. Also `503` while shutting down. |
+| `GET /readyz` | Readiness: `200` if a database query succeeds, else `503`. |
 | `GET /metrics` | Prometheus metrics. |
 | `POST /reset` | Only with `ALLOW_RESET=true`. Deletes every task, restarts IDs at 1, re-seeds if `SEED` is set, and returns the resulting list. |
 | `GET /faults`, `POST /faults` | Only with `ALLOW_FAULTS=true`. Read or change the faults on this one instance. |
 
-Every response carries `X-App-Version`, `X-Hostname` (the container or pod name) and `X-Request-ID`.
+Every response carries `X-App-Version`, `X-Hostname` (the container ID in Docker, the pod name in Kubernetes) and `X-Request-ID`.
 
 ```bash
 curl -s localhost:8080/api/tasks
@@ -105,7 +105,7 @@ curl -s -X POST localhost:8080/faults -d '{"latency": "0s", "error_rate": 0, "db
 
 **Metrics** (`/metrics`):
 
-- `http_request_duration_seconds{method,path,status}`: a histogram per route pattern (`path="/api/tasks/{id}"`, not one series per ID; `path="unmatched"` for 404s). Buckets include `0.3` for 300 ms latency objectives.
+- `http_request_duration_seconds{method,path,status}`: a histogram per route pattern (`path="/api/tasks/{id}"`, not one series per ID; `path="unmatched"` for requests that match no route, `404` or `405`). Buckets include `0.3` for 300 ms latency objectives.
 - `todo_tasks{state="open|done"}`: counted from the database at scrape time; absent while the database is unavailable.
 - `todo_build_info{version,goversion}`.
 - `go_sql_*{db_name="todo"}`: connection pool stats, including how long requests waited for a connection.
@@ -118,7 +118,7 @@ curl -s -X POST localhost:8080/faults -d '{"latency": "0s", "error_rate": 0, "db
 ```
 
 - Requests to `/healthz`, `/readyz` and `/metrics` log at `debug` when they succeed and at `warn` when they fail.
-- `5xx` responses log at `error`, and database errors add a line with the cause.
+- `5xx` responses log at `error`, and a failed database call on an app route adds a line with the cause. A request whose client gave up logs as `499`, not as a database error.
 - An incoming `X-Request-ID` (for example nginx's `$request_id`) is kept, so proxy and app log lines can be matched; otherwise the app generates one.
 
 ## Versions
@@ -133,7 +133,11 @@ while true; do curl -s -o /dev/null -D - localhost:8080/ | grep -i -E 'x-app-ver
 
 Builds of `main` are tagged `main` and `sha-<commit>` and show a gray `main-<commit>` badge.
 
+On `SIGTERM` or `Ctrl-C` the app stops taking new connections and lets open requests finish for up to 8 seconds, then exits `0`, inside the 10 seconds `docker stop` waits. A second `Ctrl-C` exits at once.
+
 ## Examples
+
+The examples turn on `ALLOW_RESET`, and the Kubernetes one also `ALLOW_FAULTS`, so anyone who can reach the app can wipe its tasks or slow it down. That suits a laptop or a class cluster. On a machine with a public address, remove those variables or keep the port private.
 
 ### Docker Compose: nginx in front
 
@@ -141,13 +145,13 @@ Builds of `main` are tagged `main` and `sha-<commit>` and show a gray `main-<com
 
 ```bash
 cd examples/compose
-docker compose up -d
+docker compose up -d --wait
 curl -i localhost:8080/
 docker compose logs proxy app
 docker compose down -v
 ```
 
-The image has no shell or curl, so the Compose healthcheck runs `/todo healthcheck`, which exits `0` when `/healthz` answers `200`.
+`--wait` returns once both containers pass their healthchecks, so the first request does not race nginx starting. The app image has no shell or curl, so its healthcheck runs `/todo healthcheck`, which exits `0` when `/healthz` answers `200`; nginx's healthcheck fetches `/healthz` through the proxy.
 
 ### Kubernetes: minikube and k3s
 
@@ -160,25 +164,52 @@ kubectl rollout status deployment/cs312-todo
 
 - **minikube:** `minikube addons enable ingress` (or the `traefik` addon), then `minikube tunnel` and open <http://localhost>. Without an ingress: `kubectl port-forward service/cs312-todo 8080:80`.
 - **k3s:** Traefik is installed and is the default class, so the app answers on port 80 of the node.
-- **Graceful rollouts.** A `preStop` sleep keeps a terminating pod serving for 5 seconds while the Service and ingress stop routing to it. Under steady traffic, a rollout without it dropped a couple of requests; with it, none.
+- **Graceful rollouts.** A `preStop` sleep (Kubernetes 1.30 or later) keeps a terminating pod serving for 5 seconds while the Service and ingress stop routing to it. Under steady traffic, a rollout without it dropped a couple of requests; with it, none.
 - **Single node only, as written.** The two replicas share one SQLite file, which works because a ReadWriteOnce volume can be mounted by every pod on the same node. On a multi-node cluster, use `replicas: 1`. The comment at the top of [`deployment.yaml`](examples/k8s/deployment.yaml) also shows the stateless variant.
 
-Roll out v2 and watch the color change:
+Roll out v2 and watch the color change. In a second terminal, watch through the ingress: `localhost` on minikube with the tunnel running, the node's IP on k3s.
+
+```bash
+while true; do curl -s -o /dev/null -D - localhost/ | grep -i -E 'x-app-version|x-hostname'; sleep 0.5; done
+```
+
+Watch through the ingress, not `kubectl port-forward`: a port-forward attaches to one pod and disconnects when the rollout replaces it. With no ingress, watch from inside the cluster instead:
+
+```bash
+kubectl run watch --rm -it --restart=Never --image=curlimages/curl -- sh -c 'while true; do curl -s -o /dev/null -D - http://cs312-todo/ | grep -i x-app-version; sleep 0.5; done'
+```
+
+Then, in the first terminal:
 
 ```bash
 kubectl set image deployment/cs312-todo app=ghcr.io/adulbrich/cs312-todo:v2
 kubectl rollout status deployment/cs312-todo
 ```
 
+For a few seconds both versions answer, then only v2.
+
 Take one pod's database down and watch it leave the endpoints without restarting:
 
 ```bash
 POD=$(kubectl get pods -l app.kubernetes.io/name=cs312-todo -o name | head -1)
 kubectl port-forward "$POD" 8081:8080 &
+PF=$!
+sleep 1
 curl -s -X POST localhost:8081/faults -d '{"db_down": true}'
-kubectl get pods -l app.kubernetes.io/name=cs312-todo -w   # READY goes to 0/1, RESTARTS stays 0
-kubectl get endpointslices -l kubernetes.io/service-name=cs312-todo
+```
+
+Within about 10 seconds, that pod's READY drops to `0/1` while RESTARTS stays `0`, and its endpoint turns not ready, so the Service and the ingress stop sending it traffic:
+
+```bash
+kubectl get pods -l app.kubernetes.io/name=cs312-todo -w   # Ctrl-C to stop watching
+kubectl get endpointslices -l kubernetes.io/service-name=cs312-todo -o custom-columns='POD:.endpoints[*].targetRef.name,READY:.endpoints[*].conditions.ready'
+```
+
+Bring it back and stop the port-forward:
+
+```bash
 curl -s -X POST localhost:8081/faults -d '{"db_down": false}'
+kill "$PF"
 ```
 
 ## Development
