@@ -45,7 +45,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if v := getenv("DB_PATH"); v != "" {
 		cfg.DBPath = v
 	}
-	if v := getenv("TITLE"); v != "" {
+	// Trimmed because a ConfigMap value written as a YAML block ends in "\n".
+	if v := strings.TrimSpace(getenv("TITLE")); v != "" {
 		cfg.Title = v
 	}
 	switch v := getenv("SEED"); v {
@@ -73,9 +74,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	if v := getenv("FAULT_LATENCY"); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil {
+		switch {
+		case err != nil:
 			fail("FAULT_LATENCY", v, "want a duration such as 400ms")
-		} else {
+		case !validLatency(d):
+			fail("FAULT_LATENCY", v, "want a duration from 0s to "+maxFaultLatency.String())
+		default:
 			cfg.Faults.Latency = d
 		}
 	}
@@ -85,7 +89,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			return
 		}
 		f, err := strconv.ParseFloat(v, 64)
-		if err != nil {
+		if err != nil || !validRate(f) {
 			fail(name, v, "want a number from 0 to 1")
 			return
 		}
@@ -93,9 +97,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	rateVar("FAULT_LATENCY_RATE", &cfg.Faults.LatencyRate)
 	rateVar("FAULT_ERROR_RATE", &cfg.Faults.ErrorRate)
-	if err := cfg.Faults.Validate(); err != nil {
-		errs = append(errs, err)
-	}
 
 	if v := getenv("LOG_LEVEL"); v != "" {
 		var level slog.Level

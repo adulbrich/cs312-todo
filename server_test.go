@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -453,4 +454,44 @@ func grepLines(s, sub string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// A client that gives up is not a database outage: no 503, no database error.
+func TestCancelledRequestIsNotADatabaseError(t *testing.T) {
+	app := newTestApp(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("GET", "/api/tasks", nil).WithContext(ctx)
+	app.handler.ServeHTTP(httptest.NewRecorder(), req)
+	for _, line := range app.logs.lines(t) {
+		if line["message"] == "database error" {
+			t.Fatalf("logged a database error: %v", line)
+		}
+		if line["message"] == "request" && line["http_status"] != float64(499) {
+			t.Fatalf("request logged with status %v, want 499", line["http_status"])
+		}
+	}
+}
+
+func TestFormDoneWithoutBodyMarksDone(t *testing.T) {
+	app := newTestApp(t, func(c *Config) { c.Seed = "demo" })
+	wantStatus(t, app.do("POST", "/tasks/3/done", ""), http.StatusSeeOther)
+	if body := app.do("GET", "/api/tasks/3", "").Body.String(); !strings.Contains(body, `"done":true`) {
+		t.Fatalf("after a bare POST, task 3 = %s", body)
+	}
+	wantStatus(t, app.form("/tasks/3/done", url.Values{"done": {"false"}}), http.StatusSeeOther)
+	if body := app.do("GET", "/api/tasks/3", "").Body.String(); !strings.Contains(body, `"done":false`) {
+		t.Fatalf("after done=false, task 3 = %s", body)
+	}
+}
+
+func TestPageSummaryCountsEveryTask(t *testing.T) {
+	app := newTestApp(t, nil)
+	for range listLimit + 5 {
+		wantStatus(t, app.do("POST", "/api/tasks", `{"title":"t"}`), http.StatusCreated)
+	}
+	app.do("PATCH", "/api/tasks/1", `{"done":true}`)
+	if body := app.do("GET", "/", "").Body.String(); !strings.Contains(body, "204 open, 1 done") {
+		t.Fatalf("summary = %q", grepLines(body, "summary"))
+	}
 }

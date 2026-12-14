@@ -82,6 +82,19 @@ func run() error {
 	)
 	logger.Debug("initial faults", "faults", cfg.Faults)
 
+	return serve(ctx, stop, httpServer, ln, logger, shutdownGrace)
+}
+
+// shutdownGrace is how long open requests get to finish after SIGTERM or
+// Ctrl-C. It fits inside the 10 seconds that docker stop and Compose wait
+// before SIGKILL, so the app exits on its own even with a request stuck open.
+const shutdownGrace = 8 * time.Second
+
+// serve runs the server until ctx ends (SIGINT or SIGTERM), then lets open
+// requests finish for up to grace. A second signal during that wait stops the
+// process at once. Requests still open when grace runs out are cut off; that
+// is a normal stop, not an error.
+func serve(ctx context.Context, stop context.CancelFunc, httpServer *http.Server, ln net.Listener, logger *slog.Logger, grace time.Duration) error {
 	errc := make(chan error, 1)
 	go func() { errc <- httpServer.Serve(ln) }()
 
@@ -90,13 +103,17 @@ func run() error {
 		return err
 	case <-ctx.Done():
 	}
+	stop() // restore default signal handling, so a second Ctrl-C exits now
 
 	logger.Info("shutting down")
-	srv.BeginShutdown()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
 	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		logger.Warn("requests still open after the grace period, closing them", "grace", grace.String())
+		httpServer.Close()
 	}
 	logger.Info("stopped")
 	return nil

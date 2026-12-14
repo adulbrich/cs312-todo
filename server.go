@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -29,14 +28,13 @@ const maxBodyBytes = 8 << 10
 // Server serves the page, the JSON API, probes, metrics and the opt-in
 // admin routes.
 type Server struct {
-	cfg          Config
-	store        *Store
-	faults       *Faults
-	metrics      *Metrics
-	logger       *slog.Logger
-	version      string
-	hostname     string
-	shuttingDown atomic.Bool
+	cfg      Config
+	store    *Store
+	faults   *Faults
+	metrics  *Metrics
+	logger   *slog.Logger
+	version  string
+	hostname string
 }
 
 // NewServer wires the parts together.
@@ -85,9 +83,6 @@ func (s *Server) Handler() http.Handler {
 	return s.observe(mux)
 }
 
-// BeginShutdown makes /readyz fail so load balancers stop sending traffic.
-func (s *Server) BeginShutdown() { s.shuttingDown.Store(true) }
-
 // ---- Page and form handlers ----
 
 type pageData struct {
@@ -102,7 +97,8 @@ type pageData struct {
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.store.List(r.Context())
+	// The counts cover every task, not only the newest ones the list shows.
+	tasks, open, done, err := s.store.ListAndCounts(r.Context())
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -114,13 +110,8 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Hostname: s.hostname,
 		Accent:   template.CSS(accentFor(s.version)), // from a fixed palette
 		Tasks:    tasks,
-	}
-	for _, t := range tasks {
-		if t.Done {
-			data.Done++
-		} else {
-			data.Open++
-		}
+		Open:     open,
+		Done:     done,
 	}
 	var buf bytes.Buffer
 	if err := indexTemplate.Execute(&buf, data); err != nil {
@@ -155,7 +146,9 @@ func (s *Server) handleFormDone(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid form")
 		return
 	}
-	if _, err := s.store.SetDone(r.Context(), id, r.PostFormValue("done") == "true"); err != nil {
+	// The page sends done=true or done=false. A bare POST to .../done, as a
+	// script might send, marks the task done, as the path says.
+	if _, err := s.store.SetDone(r.Context(), id, r.PostFormValue("done") != "false"); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -270,10 +263,6 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // handleReadyz is readiness: it runs a real query, so it fails when the
 // database is unusable, whether broken for real or by the db_down fault.
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	if s.shuttingDown.Load() {
-		writeError(w, r, http.StatusServiceUnavailable, "shutting down")
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
 	if err := s.store.Ping(ctx); err != nil {
@@ -321,6 +310,11 @@ func (s *Server) handlePostFaults(w http.ResponseWriter, r *http.Request) {
 
 // fail maps store errors to status codes.
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		// The client went away mid-query. That is not a database outage and
+		// nobody is left to answer; observe logs the request as 499.
+		return
+	}
 	switch {
 	case errors.Is(err, ErrNotFound):
 		writeError(w, r, http.StatusNotFound, "task not found")

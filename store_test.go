@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +15,18 @@ import (
 func openMemory(t *testing.T) *Store {
 	t.Helper()
 	s, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// openFile opens a fresh database file, which uses WAL and a pool of
+// connections like the image does.
+func openFile(t *testing.T) *Store {
+	t.Helper()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "todo.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,5 +281,180 @@ func TestStoreSharedFile(t *testing.T) {
 	}
 	if len(tasks) != len(demoTasks)+1 || tasks[len(tasks)-1].ID != created.ID {
 		t.Fatalf("pod B sees %d tasks, want %d including pod A's write", len(tasks), len(demoTasks)+1)
+	}
+}
+
+// The page shows the task list and a summary of counts. Read with two separate
+// queries, a write landing between them made the two disagree.
+func TestListAndCountsShareASnapshot(t *testing.T) {
+	s := openFile(t)
+	ctx := context.Background()
+	stop := make(chan struct{})
+	writer := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				writer <- nil
+				return
+			default:
+			}
+			task, err := s.Create(ctx, "churn")
+			if err == nil {
+				err = s.Delete(ctx, task.ID)
+			}
+			if err != nil {
+				writer <- err
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		if err := <-writer; err != nil {
+			t.Errorf("writer: %v", err)
+		}
+	}()
+
+	for range 1000 {
+		tasks, open, done, err := s.ListAndCounts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tasks) != open+done {
+			t.Fatalf("the list has %d tasks but the counts say %d open and %d done", len(tasks), open, done)
+		}
+	}
+}
+
+// The image runs as UID 65532, so a bind-mounted host directory is often not
+// writable. SQLite's own message ("unable to open database file") does not
+// say why; the error should name the directory and the UID.
+func TestOpenStoreExplainsUnwritableLocation(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write anywhere")
+	}
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	readonly := filepath.Join(dir, "readonly")
+	if err := os.Mkdir(readonly, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := OpenStore(filepath.Join(readonly, "todo.db")); err != nil {
+		t.Fatal(err)
+	} else {
+		s.Close()
+	}
+	for _, name := range []string{"todo.db", "todo.db-wal", "todo.db-shm"} {
+		os.Chmod(filepath.Join(readonly, name), 0o444)
+	}
+	t.Cleanup(func() { os.Chmod(readonly, 0o755) })
+	os.Chmod(readonly, 0o555)
+
+	uid := fmt.Sprintf("uid %d", os.Getuid())
+	for _, path := range []string{
+		filepath.Join(dir, "missing", "todo.db"),
+		filepath.Join(locked, "todo.db"),
+		filepath.Join(readonly, "todo.db"),
+	} {
+		s, err := OpenStore(path)
+		if err == nil {
+			s.Close()
+			t.Errorf("OpenStore(%s) succeeded, want an error", path)
+			continue
+		}
+		if msg := err.Error(); !strings.Contains(msg, filepath.Dir(path)) || !strings.Contains(msg, uid) {
+			t.Errorf("OpenStore(%s) error %q does not name the directory and %s", path, msg, uid)
+		}
+	}
+}
+
+func TestFileStoreSettings(t *testing.T) {
+	s := openFile(t)
+	var mode string
+	if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("journal_mode = %q, %v; want wal", mode, err)
+	}
+	var timeout int
+	if err := s.db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil || timeout != 5000 {
+		t.Fatalf("busy_timeout = %d, %v; want 5000", timeout, err)
+	}
+}
+
+// Two pods starting together on a fresh file race to switch it to WAL. That
+// switch does not wait on busy_timeout, so the loser used to fail at startup.
+func TestConcurrentOpenOnFreshFile(t *testing.T) {
+	for run := range 100 {
+		path := filepath.Join(t.TempDir(), "todo.db")
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s, err := OpenStore(path)
+				if err == nil {
+					err = s.Seed(context.Background(), "demo")
+					s.Close()
+				}
+				errs[i] = err
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatalf("run %d: %v", run, err)
+			}
+		}
+	}
+}
+
+// Restarting into the seed must give the same next ID as POST /reset.
+func TestSeedAfterRestartMatchesReset(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "todo.db")
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Seed(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, "extra"); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _ := s.List(ctx)
+	for _, task := range tasks {
+		if err := s.Delete(ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+
+	s, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Seed(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	afterRestart, err := s.Create(ctx, "next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reset(ctx, "demo"); err != nil {
+		t.Fatal(err)
+	}
+	afterReset, err := s.Create(ctx, "next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRestart.ID != afterReset.ID {
+		t.Fatalf("next ID after restart = %d, after reset = %d", afterRestart.ID, afterReset.ID)
 	}
 }

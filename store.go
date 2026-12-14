@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite" // pure-Go SQLite driver, registered as "sqlite"
+	"modernc.org/sqlite" // pure-Go SQLite driver, registered as "sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
@@ -71,8 +74,9 @@ func OpenStore(path string) (*Store, error) {
 	if !memory {
 		// WAL lets readers run while a writer commits, busy_timeout makes a
 		// writer wait for the lock instead of failing at once (two pods can
-		// share one file on a single-node PVC), and txlock=immediate takes the
-		// write lock at BEGIN so concurrent transactions cannot deadlock.
+		// share one file on a single-node PVC; see the retry below for the
+		// first open), and txlock=immediate takes the write lock at BEGIN so
+		// concurrent transactions cannot deadlock.
 		// temp_store=memory keeps SQLite's scratch files off the root
 		// filesystem, which the Kubernetes example mounts read-only.
 		dsn = "file:" + path + "?_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_txlock=immediate&_pragma=temp_store(memory)"
@@ -94,11 +98,49 @@ func OpenStore(path string) (*Store, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	// The first connection to a fresh file switches it to WAL. That switch
+	// needs an exclusive lock and does not wait on busy_timeout, so a second
+	// pod opening the same new file at that moment gets SQLITE_BUSY. Retry
+	// until the switch is done; after that, opens never contend this way.
+	for {
+		_, err = db.ExecContext(ctx, schema)
+		if !isBusy(err) || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
 		db.Close()
+		if !memory && isUnwritable(err) {
+			// SQLite does not say why. In the image the usual cause is a
+			// bind-mounted host directory that UID 65532 cannot write.
+			err = fmt.Errorf("%w: the directory %s must exist, and uid %d must be able to write to it and to the database files in it",
+				err, filepath.Dir(path), os.Getuid())
+		}
 		return nil, err
 	}
 	return &Store{db: db}, nil
+}
+
+// sqliteCode returns the primary result code of a SQLite error, or 0.
+func sqliteCode(err error) int {
+	var e *sqlite.Error
+	if !errors.As(err, &e) {
+		return 0
+	}
+	return e.Code() & 0xff
+}
+
+func isBusy(err error) bool { return sqliteCode(err) == sqlite3.SQLITE_BUSY }
+
+// isUnwritable reports whether SQLite could not open or could not write the
+// database file.
+func isUnwritable(err error) bool {
+	switch sqliteCode(err) {
+	case sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY:
+		return true
+	}
+	return false
 }
 
 // SetGate installs the check that simulates an unreachable database.
@@ -135,12 +177,22 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
+// querier is what the read queries need, from either *sql.DB or *sql.Tx.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // List returns the newest listLimit tasks, oldest first.
 func (s *Store) List(ctx context.Context) ([]Task, error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	return listTasks(ctx, s.db)
+}
+
+func listTasks(ctx context.Context, q querier) ([]Task, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT id, title, done, created_at FROM (
 			SELECT id, title, done, created_at FROM tasks ORDER BY id DESC LIMIT ?
 		) ORDER BY id`, listLimit)
@@ -216,12 +268,39 @@ func (s *Store) Delete(ctx context.Context, id int64) error {
 	return nil
 }
 
-// Counts returns how many tasks are open and done, for the todo_tasks gauge.
+// ListAndCounts returns List and Counts from one snapshot of the database, so
+// the page's summary always matches the tasks it shows.
+func (s *Store) ListAndCounts(ctx context.Context) (tasks []Task, open, done int, err error) {
+	if err := s.check(); err != nil {
+		return nil, 0, 0, err
+	}
+	// ReadOnly makes the driver send a plain BEGIN instead of the BEGIN
+	// IMMEDIATE that _txlock asks for, so the page never waits for the write
+	// lock. In WAL mode the first read fixes the snapshot both queries see.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, 0, unavailable(err)
+	}
+	defer tx.Rollback()
+	if tasks, err = listTasks(ctx, tx); err != nil {
+		return nil, 0, 0, err
+	}
+	if open, done, err = countTasks(ctx, tx); err != nil {
+		return nil, 0, 0, err
+	}
+	return tasks, open, done, nil
+}
+
+// Counts returns how many tasks are open and done.
 func (s *Store) Counts(ctx context.Context) (open, done int, err error) {
 	if err := s.check(); err != nil {
 		return 0, 0, err
 	}
-	err = s.db.QueryRowContext(ctx,
+	return countTasks(ctx, s.db)
+}
+
+func countTasks(ctx context.Context, q querier) (open, done int, err error) {
+	err = q.QueryRowContext(ctx,
 		`SELECT coalesce(sum(done = 0), 0), coalesce(sum(done = 1), 0) FROM tasks`).Scan(&open, &done)
 	if err != nil {
 		return 0, 0, unavailable(err)
@@ -250,6 +329,11 @@ func (s *Store) Seed(ctx context.Context, name string) error {
 	if exists {
 		return nil
 	}
+	// Restart IDs as Reset does, so restarting into the seed and POST /reset
+	// give the same next ID even after every task was deleted.
+	if err := restartIDs(ctx, tx); err != nil {
+		return err
+	}
 	if err := insertDemo(ctx, tx); err != nil {
 		return err
 	}
@@ -273,18 +357,33 @@ func (s *Store) Reset(ctx context.Context, seed string) ([]Task, error) {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks`); err != nil {
 		return nil, unavailable(err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`); err != nil {
-		return nil, unavailable(err)
+	if err := restartIDs(ctx, tx); err != nil {
+		return nil, err
 	}
 	if seed != "" {
 		if err := insertDemo(ctx, tx); err != nil {
 			return nil, err
 		}
 	}
+	// List inside the transaction, so nothing after the commit can fail: once
+	// the wipe is committed, the handler has the result and logs the reset.
+	tasks, err := listTasks(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, unavailable(err)
 	}
-	return s.List(ctx)
+	return tasks, nil
+}
+
+// restartIDs drops the AUTOINCREMENT high-water mark, so new IDs continue
+// from the tasks in the table, not from tasks deleted earlier.
+func restartIDs(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`); err != nil {
+		return unavailable(err)
+	}
+	return nil
 }
 
 func insertDemo(ctx context.Context, tx *sql.Tx) error {

@@ -1,6 +1,6 @@
 # cs312-todo behind nginx, each in its own container.
 #
-#   docker compose up -d
+#   docker compose up -d --wait
 #   curl -i http://localhost:8080/
 #
 # Only nginx publishes a port; the app is reachable from nginx by its
@@ -21,10 +21,9 @@ services:
     healthcheck:
       # The image has no shell or curl, so the binary checks itself.
       test: ["CMD", "/todo", "healthcheck"]
-      interval: 10s
-      timeout: 3s
+      interval: 2s # short, so `docker compose up --wait` returns in seconds
+      timeout: 2s
       retries: 3
-      start_period: 5s
 
   proxy:
     image: nginx:1.30-alpine
@@ -35,6 +34,13 @@ services:
     depends_on:
       app:
         condition: service_healthy
+    healthcheck:
+      # Healthy means nginx can reach the app's /healthz.
+      # `docker compose up -d --wait` returns once this passes.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 3
 
 volumes:
   todo-data:

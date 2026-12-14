@@ -27,6 +27,24 @@ func TestConfigDefaults(t *testing.T) {
 	}
 }
 
+// A ConfigMap value written as a YAML block (message: |) ends in a newline,
+// which would split the page's <h1> across two lines.
+func TestConfigTrimsTitle(t *testing.T) {
+	for in, want := range map[string]string{
+		"abc123's tasks\n": "abc123's tasks",
+		"  ops tasks  ":    "ops tasks",
+		" \n":              "cs312-todo",
+	} {
+		cfg, err := LoadConfig(env(map[string]string{"TITLE": in}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Title != want {
+			t.Errorf("TITLE=%q gives title %q, want %q", in, cfg.Title, want)
+		}
+	}
+}
+
 func TestConfigParsesEverything(t *testing.T) {
 	cfg, err := LoadConfig(env(map[string]string{
 		"PORT": "9090", "DB_PATH": ":memory:", "SEED": "demo", "TITLE": "ops tasks",
@@ -54,7 +72,7 @@ func TestConfigReportsEveryBadVariable(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	for _, name := range []string{"PORT", "SEED", "ALLOW_RESET", "FAULT_LATENCY", "error rate", "LOG_LEVEL"} {
+	for _, name := range []string{"PORT", "SEED", "ALLOW_RESET", "FAULT_LATENCY", "FAULT_ERROR_RATE", "LOG_LEVEL"} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error does not mention %s: %v", name, err)
 		}
@@ -77,6 +95,25 @@ func TestAccentByMajorVersion(t *testing.T) {
 		}
 		if got := badgeFor(v); got != want.badge {
 			t.Errorf("badgeFor(%q) = %s, want %s", v, got, want.badge)
+		}
+	}
+}
+
+// Out-of-range and non-numeric fault values must name the variable.
+func TestConfigRejectsBadFaultValues(t *testing.T) {
+	cases := []struct{ name, value string }{
+		{"FAULT_LATENCY", "2m"},
+		{"FAULT_LATENCY", "-1s"},
+		{"FAULT_LATENCY_RATE", "-1"},
+		{"FAULT_LATENCY_RATE", "NaN"},
+		{"FAULT_ERROR_RATE", "1.5"},
+		{"FAULT_ERROR_RATE", "NaN"},
+		{"FAULT_ERROR_RATE", "Inf"},
+	}
+	for _, c := range cases {
+		_, err := LoadConfig(env(map[string]string{c.name: c.value}))
+		if err == nil || !strings.Contains(err.Error(), c.name) {
+			t.Errorf("%s=%s: error = %v, want one naming %s", c.name, c.value, err, c.name)
 		}
 	}
 }
