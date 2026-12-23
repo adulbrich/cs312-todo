@@ -265,7 +265,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
-	if err := s.store.Ping(ctx); err != nil {
+	err := s.store.Ping(ctx)
+	if errors.Is(err, context.Canceled) {
+		return // the client gave up; observe logs the request as 499
+	}
+	if err != nil {
 		writeError(w, r, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
@@ -310,12 +314,10 @@ func (s *Server) handlePostFaults(w http.ResponseWriter, r *http.Request) {
 
 // fail maps store errors to status codes.
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
-	if r.Context().Err() != nil {
+	switch {
+	case errors.Is(err, context.Canceled):
 		// The client went away mid-query. That is not a database outage and
 		// nobody is left to answer; observe logs the request as 499.
-		return
-	}
-	switch {
 	case errors.Is(err, ErrNotFound):
 		writeError(w, r, http.StatusNotFound, "task not found")
 	case errors.Is(err, ErrInvalidTitle):
