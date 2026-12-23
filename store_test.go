@@ -95,10 +95,10 @@ func TestStoreTitleValidation(t *testing.T) {
 func TestStoreSeedOnlyWhenEmpty(t *testing.T) {
 	ctx := context.Background()
 	s := openMemory(t)
-	if err := s.Seed(ctx, "demo"); err != nil {
+	if err := s.Seed(ctx, demoTasks); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Seed(ctx, "demo"); err != nil {
+	if err := s.Seed(ctx, demoTasks); err != nil {
 		t.Fatal(err)
 	}
 	tasks, err := s.List(ctx)
@@ -118,7 +118,7 @@ func TestStoreSeedOnlyWhenEmpty(t *testing.T) {
 func TestStoreResetIsDeterministic(t *testing.T) {
 	ctx := context.Background()
 	s := openMemory(t)
-	if err := s.Seed(ctx, "demo"); err != nil {
+	if err := s.Seed(ctx, demoTasks); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Create(ctx, "extra"); err != nil {
@@ -128,7 +128,7 @@ func TestStoreResetIsDeterministic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tasks, err := s.Reset(ctx, "demo")
+	tasks, err := s.Reset(ctx, demoTasks)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestStoreResetIsDeterministic(t *testing.T) {
 		t.Fatalf("next ID after reset = %d, want %d", next.ID, len(demoTasks)+1)
 	}
 
-	empty, err := s.Reset(ctx, "")
+	empty, err := s.Reset(ctx, nil)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("Reset without seed = %+v, %v", empty, err)
 	}
@@ -158,7 +158,7 @@ func TestStoreGateMakesEverythingUnavailable(t *testing.T) {
 
 	checks := map[string]error{
 		"Ping":   s.Ping(ctx),
-		"Seed":   s.Seed(ctx, "demo"),
+		"Seed":   s.Seed(ctx, demoTasks),
 		"Delete": s.Delete(ctx, 1),
 	}
 	_, checks["List"] = s.List(ctx)
@@ -166,7 +166,7 @@ func TestStoreGateMakesEverythingUnavailable(t *testing.T) {
 	_, checks["Create"] = s.Create(ctx, "x")
 	_, checks["SetDone"] = s.SetDone(ctx, 1, true)
 	_, _, checks["Counts"] = s.Counts(ctx)
-	_, checks["Reset"] = s.Reset(ctx, "demo")
+	_, checks["Reset"] = s.Reset(ctx, demoTasks)
 	for name, err := range checks {
 		if !errors.Is(err, ErrUnavailable) {
 			t.Errorf("%s with gate down = %v, want ErrUnavailable", name, err)
@@ -260,7 +260,7 @@ func TestStoreSharedFile(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs <- s.Seed(ctx, "demo")
+			errs <- s.Seed(ctx, demoTasks)
 		}()
 	}
 	wg.Wait()
@@ -398,7 +398,7 @@ func TestConcurrentOpenOnFreshFile(t *testing.T) {
 				defer wg.Done()
 				s, err := OpenStore(path)
 				if err == nil {
-					err = s.Seed(context.Background(), "demo")
+					err = s.Seed(context.Background(), demoTasks)
 					s.Close()
 				}
 				errs[i] = err
@@ -421,7 +421,7 @@ func TestSeedAfterRestartMatchesReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Seed(ctx, "demo"); err != nil {
+	if err := s.Seed(ctx, demoTasks); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Create(ctx, "extra"); err != nil {
@@ -440,14 +440,14 @@ func TestSeedAfterRestartMatchesReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err := s.Seed(ctx, "demo"); err != nil {
+	if err := s.Seed(ctx, demoTasks); err != nil {
 		t.Fatal(err)
 	}
 	afterRestart, err := s.Create(ctx, "next")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Reset(ctx, "demo"); err != nil {
+	if _, err := s.Reset(ctx, demoTasks); err != nil {
 		t.Fatal(err)
 	}
 	afterReset, err := s.Create(ctx, "next")
