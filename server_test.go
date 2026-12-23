@@ -46,6 +46,7 @@ func (b *syncBuffer) lines(t *testing.T) []map[string]any {
 
 type testApp struct {
 	t       *testing.T
+	srv     *Server
 	handler http.Handler
 	faults  *Faults
 	logs    *syncBuffer
@@ -61,20 +62,13 @@ func newTestApp(t *testing.T, mutate func(*Config)) *testApp {
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	store, err := OpenStore(cfg.DBPath)
+	logs := &syncBuffer{}
+	srv, err := NewServer(cfg, newLogger(logs, cfg.LogLevel), "v2.1.0", "pod-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { store.Close() })
-	if err := store.Seed(t.Context(), cfg.Seed); err != nil {
-		t.Fatal(err)
-	}
-	faults := NewFaults(cfg.Faults)
-	store.SetGate(faults.DBDown)
-	logs := &syncBuffer{}
-	logger := newLogger(logs, cfg.LogLevel)
-	srv := NewServer(cfg, store, faults, NewMetrics("v2.1.0", store), logger, "v2.1.0", "pod-a")
-	return &testApp{t: t, handler: srv.Handler(), faults: faults, logs: logs}
+	t.Cleanup(func() { srv.Close() })
+	return &testApp{t: t, srv: srv, handler: srv.Handler(), faults: srv.faults, logs: logs}
 }
 
 func (a *testApp) do(method, target, body string, header ...string) *httptest.ResponseRecorder {

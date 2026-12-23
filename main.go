@@ -41,26 +41,16 @@ func run() error {
 	}
 	logger := newLogger(os.Stdout, cfg.LogLevel)
 
-	store, err := OpenStore(cfg.DBPath)
+	hostname, _ := os.Hostname()
+	srv, err := NewServer(cfg, logger, version, hostname)
 	if err != nil {
-		return fmt.Errorf("open database %s: %w", cfg.DBPath, err)
+		return err
 	}
-	defer store.Close()
+	defer srv.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Seed against the real database before the db_down gate goes in, so a
-	// pod started with FAULT_DB_DOWN=true still comes up live but not ready.
-	if err := store.Seed(ctx, cfg.Seed); err != nil {
-		return fmt.Errorf("seed database: %w", err)
-	}
-	faults := NewFaults(cfg.Faults)
-	store.SetGate(faults.DBDown)
-
-	hostname, _ := os.Hostname()
-	metrics := NewMetrics(version, store)
-	srv := NewServer(cfg, store, faults, metrics, logger, version, hostname)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),

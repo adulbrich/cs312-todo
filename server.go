@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
@@ -29,6 +30,7 @@ const maxBodyBytes = 8 << 10
 // admin routes.
 type Server struct {
 	cfg      Config
+	seed     []Task // what an empty database starts with, and what reset restores
 	store    *Store
 	faults   *Faults
 	metrics  *Metrics
@@ -37,18 +39,42 @@ type Server struct {
 	hostname string
 }
 
-// NewServer wires the parts together.
-func NewServer(cfg Config, store *Store, faults *Faults, metrics *Metrics, logger *slog.Logger, version, hostname string) *Server {
+// NewServer opens the database, seeds it if it is empty, and wires the parts
+// together. The Server it returns is ready to serve; Close releases it.
+func NewServer(cfg Config, logger *slog.Logger, version, hostname string) (*Server, error) {
+	// LoadConfig allows only "demo" or unset.
+	var seed []Task
+	if cfg.Seed == "demo" {
+		seed = demoTasks
+	}
+
+	store, err := OpenStore(cfg.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("open database %s: %w", cfg.DBPath, err)
+	}
+	// Seed against the real database before the db_down gate goes in, so a
+	// pod started with FAULT_DB_DOWN=true still comes up live but not ready.
+	if err := store.Seed(context.Background(), seed); err != nil {
+		store.Close()
+		return nil, fmt.Errorf("seed database: %w", err)
+	}
+	faults := NewFaults(cfg.Faults)
+	store.SetGate(faults.DBDown)
+
 	return &Server{
 		cfg:      cfg,
+		seed:     seed,
 		store:    store,
 		faults:   faults,
-		metrics:  metrics,
+		metrics:  NewMetrics(version, store),
 		logger:   logger,
 		version:  version,
 		hostname: hostname,
-	}
+	}, nil
 }
+
+// Close closes the database.
+func (s *Server) Close() error { return s.store.Close() }
 
 // Handler returns the routed, instrumented handler.
 func (s *Server) Handler() http.Handler {
@@ -275,7 +301,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 // ---- Admin routes ----
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.store.Reset(r.Context(), s.cfg.Seed)
+	tasks, err := s.store.Reset(r.Context(), s.seed)
 	if err != nil {
 		s.fail(w, r, err)
 		return
