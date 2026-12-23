@@ -312,10 +312,10 @@ func countTasks(ctx context.Context, q querier) (open, done int, err error) {
 	return open, done, err
 }
 
-// Seed loads the named sample set if the table is empty. It runs in one
-// write transaction, so two pods starting at once cannot both seed.
-func (s *Store) Seed(ctx context.Context, name string) error {
-	if name == "" {
+// Seed loads tasks if the table is empty. It runs in one write transaction,
+// so two pods starting at once cannot both seed.
+func (s *Store) Seed(ctx context.Context, tasks []Task) error {
+	if len(tasks) == 0 {
 		return nil
 	}
 	return s.query(ctx, func() error {
@@ -336,16 +336,16 @@ func (s *Store) Seed(ctx context.Context, name string) error {
 		if err := restartIDs(ctx, tx); err != nil {
 			return err
 		}
-		if err := insertDemo(ctx, tx); err != nil {
+		if err := insertTasks(ctx, tx, tasks); err != nil {
 			return err
 		}
 		return tx.Commit()
 	})
 }
 
-// Reset deletes every task, restarts IDs at 1, and re-seeds when seed is set.
-// It returns the resulting task list.
-func (s *Store) Reset(ctx context.Context, seed string) (tasks []Task, err error) {
+// Reset deletes every task, restarts IDs at 1, and loads seed, which may be
+// empty. It returns the resulting task list.
+func (s *Store) Reset(ctx context.Context, seed []Task) (tasks []Task, err error) {
 	err = s.query(ctx, func() error {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -358,10 +358,8 @@ func (s *Store) Reset(ctx context.Context, seed string) (tasks []Task, err error
 		if err := restartIDs(ctx, tx); err != nil {
 			return err
 		}
-		if seed != "" {
-			if err := insertDemo(ctx, tx); err != nil {
-				return err
-			}
+		if err := insertTasks(ctx, tx, seed); err != nil {
+			return err
 		}
 		// List inside the transaction, so nothing after the commit can fail:
 		// once the wipe is committed, the handler has the result and logs
@@ -384,8 +382,8 @@ func restartIDs(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-func insertDemo(ctx context.Context, tx *sql.Tx) error {
-	for _, t := range demoTasks {
+func insertTasks(ctx context.Context, tx *sql.Tx, tasks []Task) error {
+	for _, t := range tasks {
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO tasks (id, title, done, created_at) VALUES (?, ?, ?, ?)`,
 			t.ID, t.Title, t.Done, t.CreatedAt.Format(time.RFC3339))

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
@@ -29,6 +30,7 @@ const maxBodyBytes = 8 << 10
 // admin routes.
 type Server struct {
 	cfg      Config
+	seed     []Task // what an empty database starts with, and what reset restores
 	store    *Store
 	faults   *Faults
 	metrics  *Metrics
@@ -37,50 +39,89 @@ type Server struct {
 	hostname string
 }
 
-// NewServer wires the parts together.
-func NewServer(cfg Config, store *Store, faults *Faults, metrics *Metrics, logger *slog.Logger, version, hostname string) *Server {
+// NewServer opens the database, seeds it if it is empty, and wires the parts
+// together. The Server it returns can take requests at once, even if /readyz
+// answers 503; Close releases it. Cancelling ctx stops the seeding.
+func NewServer(ctx context.Context, cfg Config, logger *slog.Logger, version, hostname string) (*Server, error) {
+	// LoadConfig allows only "demo" or unset.
+	var seed []Task
+	if cfg.Seed == "demo" {
+		seed = demoTasks
+	}
+
+	store, err := OpenStore(cfg.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("open database %s: %w", cfg.DBPath, err)
+	}
+	// Seed against the real database before the db_down gate goes in, so a
+	// pod started with FAULT_DB_DOWN=true still comes up live but not ready.
+	if err := store.Seed(ctx, seed); err != nil {
+		store.Close()
+		return nil, fmt.Errorf("seed database: %w", err)
+	}
+	faults := NewFaults(cfg.Faults)
+	store.SetGate(faults.DBDown)
+
 	return &Server{
 		cfg:      cfg,
+		seed:     seed,
 		store:    store,
 		faults:   faults,
-		metrics:  metrics,
+		metrics:  NewMetrics(version, store),
 		logger:   logger,
 		version:  version,
 		hostname: hostname,
-	}
+	}, nil
 }
+
+// Close closes the database.
+func (s *Server) Close() error { return s.store.Close() }
 
 // Handler returns the routed, instrumented handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	app := func(h http.HandlerFunc) http.Handler { return s.faults.Inject(h) }
+	kinds := map[string]routeKind{} // by pattern, for observe
+	handle := func(kind routeKind, pattern string, h http.HandlerFunc) {
+		kinds[pattern] = kind
+		if kind.faulted {
+			mux.Handle(pattern, s.faults.Inject(h))
+			return
+		}
+		mux.Handle(pattern, h)
+	}
 
-	// App routes: faults apply here and nowhere else.
-	mux.Handle("GET /{$}", app(s.handleIndex))
-	mux.Handle("POST /tasks", app(s.handleFormCreate))
-	mux.Handle("POST /tasks/{id}/done", app(s.handleFormDone))
-	mux.Handle("POST /tasks/{id}/delete", app(s.handleFormDelete))
-	mux.Handle("GET /api/tasks", app(s.handleAPIList))
-	mux.Handle("POST /api/tasks", app(s.handleAPICreate))
-	mux.Handle("GET /api/tasks/{id}", app(s.handleAPIGet))
-	mux.Handle("PATCH /api/tasks/{id}", app(s.handleAPIPatch))
-	mux.Handle("DELETE /api/tasks/{id}", app(s.handleAPIDelete))
+	// App routes.
+	handle(pageRoute, "GET /{$}", s.handleIndex)
+	handle(pageRoute, "POST /tasks", s.handleFormCreate)
+	handle(pageRoute, "POST /tasks/{id}/done", s.handleFormDone)
+	handle(pageRoute, "POST /tasks/{id}/delete", s.handleFormDelete)
+	handle(apiRoute, "GET /api/tasks", s.handleAPIList)
+	handle(apiRoute, "POST /api/tasks", s.handleAPICreate)
+	handle(apiRoute, "GET /api/tasks/{id}", s.handleAPIGet)
+	handle(apiRoute, "PATCH /api/tasks/{id}", s.handleAPIPatch)
+	handle(apiRoute, "DELETE /api/tasks/{id}", s.handleAPIDelete)
 
 	// Operational routes.
-	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /readyz", s.handleReadyz)
-	mux.Handle("GET /metrics", s.metrics.Handler())
+	handle(probeRoute, "GET /healthz", s.handleHealthz)
+	handle(probeRoute, "GET /readyz", s.handleReadyz)
+	handle(probeRoute, "GET /metrics", s.metrics.Handler().ServeHTTP)
 
 	// Admin routes exist only when enabled; otherwise they are plain 404s.
 	if s.cfg.AllowReset {
-		mux.HandleFunc("POST /reset", s.handleReset)
+		handle(resetRoute, "POST /reset", s.handleReset)
 	}
 	if s.cfg.AllowFaults {
-		mux.HandleFunc("GET /faults", s.handleGetFaults)
-		mux.HandleFunc("POST /faults", s.handlePostFaults)
+		handle(faultsRoute, "GET /faults", s.handleGetFaults)
+		handle(faultsRoute, "POST /faults", s.handlePostFaults)
+		// Any other method. The mux would answer the same 405, but as an
+		// unmatched request, which logs at info.
+		handle(faultsRoute, "/faults", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Allow", "GET, HEAD, POST")
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		})
 	}
 
-	return s.observe(mux)
+	return s.observe(mux, kinds)
 }
 
 // ---- Page and form handlers ----
@@ -279,7 +320,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 // ---- Admin routes ----
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
-	tasks, err := s.store.Reset(r.Context(), s.cfg.Seed)
+	tasks, err := s.store.Reset(r.Context(), s.seed)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -298,12 +339,11 @@ func (s *Server) handlePostFaults(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	next, err := patch.apply(s.faults.Get())
+	next, err := s.faults.Update(patch)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.faults.Set(next)
 	// Debug only: at the default level, faults show up as symptoms, not as
 	// a log line that names the cause.
 	s.logger.Debug("faults updated", "request_id", requestIDFrom(r.Context()), "faults", next)
@@ -355,10 +395,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-// writeError answers JSON on API and admin routes and plain text elsewhere.
+// writeError answers in the error format of the route's kind.
 func writeError(w http.ResponseWriter, r *http.Request, status int, msg string) {
-	p := r.URL.Path
-	if strings.HasPrefix(p, "/api/") || p == "/reset" || p == "/faults" {
+	if routeKindFrom(r.Context()).jsonErrors {
 		writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
@@ -429,9 +468,10 @@ func (rec *recorder) Write(b []byte) (int, error) {
 
 func (rec *recorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
 
-// observe sets the identifying headers, then logs and measures every request
-// after the mux has matched it. Fault latency happens inside, so it counts.
-func (s *Server) observe(next http.Handler) http.Handler {
+// observe sets the identifying headers and looks up the route's kind. It logs
+// every request, and measures those whose kind says so. Fault latency happens
+// inside, so it counts.
+func (s *Server) observe(mux *http.ServeMux, kinds map[string]routeKind) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := requestID(r.Header.Get("X-Request-ID"))
@@ -440,9 +480,18 @@ func (s *Server) observe(next http.Handler) http.Handler {
 		h.Set("X-App-Version", s.version)
 		h.Set("X-Hostname", s.hostname)
 
+		// Ask the mux for the route first: writeError needs the kind while the
+		// request is being served.
+		_, pattern := mux.Handler(r)
+		kind, ok := kinds[pattern]
+		if !ok {
+			kind = unmatchedRoute
+		}
+
 		rec := &recorder{ResponseWriter: w}
-		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
-		next.ServeHTTP(rec, r) // the mux sets r.Pattern on this request
+		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
+		r = r.WithContext(context.WithValue(ctx, routeKindKey{}, kind))
+		mux.ServeHTTP(rec, r)
 
 		elapsed := time.Since(start)
 		status := rec.status
@@ -452,26 +501,8 @@ func (s *Server) observe(next http.Handler) http.Handler {
 				status = 499 // client closed the request before a response
 			}
 		}
-		route := routeLabel(r.Pattern)
-
-		level := slog.LevelInfo
-		switch route {
-		case "/healthz", "/readyz", "/metrics":
-			// Probes and scrapes arrive every few seconds; show them only
-			// when they fail or when LOG_LEVEL=debug.
-			level = slog.LevelDebug
-			if status >= 400 {
-				level = slog.LevelWarn
-			}
-		case "/faults":
-			level = slog.LevelDebug
-		default:
-			if status >= 500 {
-				level = slog.LevelError
-			}
-		}
-		if route != "/faults" {
-			s.metrics.Observe(r.Method, route, status, elapsed)
+		if kind.measured {
+			s.metrics.Observe(r.Method, routeLabel(pattern), status, elapsed)
 		}
 
 		remote := r.RemoteAddr
@@ -491,6 +522,6 @@ func (s *Server) observe(next http.Handler) http.Handler {
 			attrs = append(attrs, slog.String("forwarded_for", xff))
 		}
 		attrs = append(attrs, slog.String("user_agent", r.UserAgent()))
-		s.logger.LogAttrs(context.Background(), level, "request", attrs...)
+		s.logger.LogAttrs(context.Background(), kind.logLevel(status), "request", attrs...)
 	})
 }

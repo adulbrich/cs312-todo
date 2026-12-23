@@ -28,7 +28,10 @@ func callEveryQuery(t *testing.T, s *Store, ctx context.Context) map[string]erro
 		for j := 1; j < typ.NumIn(); j++ {
 			arg := reflect.New(typ.In(j)).Elem()
 			if arg.Kind() == reflect.String {
-				arg.SetString("demo") // a valid title and a valid seed name
+				arg.SetString("demo") // a valid title
+			}
+			if typ.In(j) == reflect.TypeFor[[]Task]() {
+				arg.Set(reflect.ValueOf(demoTasks)) // an empty seed never reaches the database
 			}
 			args = append(args, arg)
 		}
