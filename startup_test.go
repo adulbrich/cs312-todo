@@ -1,8 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -15,6 +22,18 @@ func (a *testApp) tasks() []Task {
 		a.t.Fatal(err)
 	}
 	return tasks
+}
+
+func wantTasks(t *testing.T, got, want []Task) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d tasks, want %d", len(got), len(want))
+	}
+	for i := range got {
+		if !sameTask(got[i], want[i]) {
+			t.Errorf("task %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
 }
 
 // A pod started with FAULT_DB_DOWN=true and SEED=demo comes up live but not
@@ -30,15 +49,7 @@ func TestStartWithDatabaseFaultStillSeeds(t *testing.T) {
 
 	wantStatus(t, app.do("POST", "/faults", `{"db_down":false}`), 200)
 	wantStatus(t, app.do("GET", "/readyz", ""), 200)
-	tasks := app.tasks()
-	if len(tasks) != len(demoTasks) {
-		t.Fatalf("got %d tasks after clearing the fault, want %d", len(tasks), len(demoTasks))
-	}
-	for i, task := range tasks {
-		if !sameTask(task, demoTasks[i]) {
-			t.Errorf("task %d = %+v, want %+v", i, task, demoTasks[i])
-		}
-	}
+	wantTasks(t, app.tasks(), demoTasks)
 }
 
 // On a database file, tasks outlive the process, and a restart with
@@ -56,13 +67,23 @@ func TestRestartOnDatabaseFileKeepsTasks(t *testing.T) {
 	}
 	wantStatus(t, app.do("GET", "/readyz", ""), 503) // Close closed the database
 
-	after := newTestApp(t, onFile).tasks()
-	if len(after) != len(before) {
-		t.Fatalf("got %d tasks after the restart, want %d", len(after), len(before))
+	wantTasks(t, newTestApp(t, onFile).tasks(), before)
+}
+
+// SIGTERM during startup cancels the context. NewServer must report that
+// instead of serving, and must not leave the database open.
+func TestCancelledStartupClosesDatabase(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	path := filepath.Join(t.TempDir(), "todo.db")
+	cfg := Config{DBPath: path, Seed: "demo"}
+
+	_, err := NewServer(ctx, cfg, newLogger(io.Discard, slog.LevelInfo), "v2.1.0", "pod-a")
+	if err == nil || !strings.Contains(err.Error(), "seed database") {
+		t.Fatalf("NewServer with a cancelled context = %v, want a seed database error", err)
 	}
-	for i, task := range after {
-		if !sameTask(task, before[i]) {
-			t.Errorf("task %d = %+v, want %+v", i, task, before[i])
-		}
+	// SQLite removes the -wal file when the last connection closes.
+	if _, err := os.Stat(path + "-wal"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("stat %s-wal = %v, want it gone: the database is still open", path, err)
 	}
 }

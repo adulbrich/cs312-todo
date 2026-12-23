@@ -41,15 +41,15 @@ func run() error {
 	}
 	logger := newLogger(os.Stdout, cfg.LogLevel)
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	hostname, _ := os.Hostname()
-	srv, err := NewServer(cfg, logger, version, hostname)
+	srv, err := NewServer(ctx, cfg, logger, version, hostname)
 	if err != nil {
 		return err
 	}
 	defer srv.Close()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,

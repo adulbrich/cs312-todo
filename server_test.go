@@ -63,7 +63,7 @@ func newTestApp(t *testing.T, mutate func(*Config)) *testApp {
 		mutate(&cfg)
 	}
 	logs := &syncBuffer{}
-	srv, err := NewServer(cfg, newLogger(logs, cfg.LogLevel), "v2.1.0", "pod-a")
+	srv, err := NewServer(t.Context(), cfg, newLogger(logs, cfg.LogLevel), "v2.1.0", "pod-a")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -40,8 +40,9 @@ type Server struct {
 }
 
 // NewServer opens the database, seeds it if it is empty, and wires the parts
-// together. The Server it returns is ready to serve; Close releases it.
-func NewServer(cfg Config, logger *slog.Logger, version, hostname string) (*Server, error) {
+// together. The Server it returns can take requests at once, even if /readyz
+// answers 503; Close releases it. Cancelling ctx stops the seeding.
+func NewServer(ctx context.Context, cfg Config, logger *slog.Logger, version, hostname string) (*Server, error) {
 	// LoadConfig allows only "demo" or unset.
 	var seed []Task
 	if cfg.Seed == "demo" {
@@ -54,7 +55,7 @@ func NewServer(cfg Config, logger *slog.Logger, version, hostname string) (*Serv
 	}
 	// Seed against the real database before the db_down gate goes in, so a
 	// pod started with FAULT_DB_DOWN=true still comes up live but not ready.
-	if err := store.Seed(context.Background(), seed); err != nil {
+	if err := store.Seed(ctx, seed); err != nil {
 		store.Close()
 		return nil, fmt.Errorf("seed database: %w", err)
 	}
