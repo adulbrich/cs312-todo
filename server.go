@@ -68,11 +68,11 @@ func (s *Server) Handler() http.Handler {
 	handle(pageRoute, "POST /tasks", s.handleFormCreate)
 	handle(pageRoute, "POST /tasks/{id}/done", s.handleFormDone)
 	handle(pageRoute, "POST /tasks/{id}/delete", s.handleFormDelete)
-	handle(tasksRoute, "GET /api/tasks", s.handleAPIList)
-	handle(tasksRoute, "POST /api/tasks", s.handleAPICreate)
-	handle(tasksRoute, "GET /api/tasks/{id}", s.handleAPIGet)
-	handle(tasksRoute, "PATCH /api/tasks/{id}", s.handleAPIPatch)
-	handle(tasksRoute, "DELETE /api/tasks/{id}", s.handleAPIDelete)
+	handle(apiRoute, "GET /api/tasks", s.handleAPIList)
+	handle(apiRoute, "POST /api/tasks", s.handleAPICreate)
+	handle(apiRoute, "GET /api/tasks/{id}", s.handleAPIGet)
+	handle(apiRoute, "PATCH /api/tasks/{id}", s.handleAPIPatch)
+	handle(apiRoute, "DELETE /api/tasks/{id}", s.handleAPIDelete)
 
 	// Operational routes.
 	handle(probeRoute, "GET /healthz", s.handleHealthz)
@@ -438,8 +438,9 @@ func (rec *recorder) Write(b []byte) (int, error) {
 
 func (rec *recorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
 
-// observe sets the identifying headers and looks up the route's kind, then logs
-// and measures every request. Fault latency happens inside, so it counts.
+// observe sets the identifying headers and looks up the route's kind. It logs
+// every request, and measures those whose kind says so. Fault latency happens
+// inside, so it counts.
 func (s *Server) observe(mux *http.ServeMux, kinds map[string]routeKind) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()

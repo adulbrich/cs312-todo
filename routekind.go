@@ -6,7 +6,7 @@ import (
 )
 
 // routeKind is everything the app decides per kind of route rather than per
-// handler. Handler gives each route its kind, and nothing else looks at paths.
+// handler. Handler gives each route its kind, and nothing else decides by path.
 type routeKind struct {
 	faulted    bool                        // latency and error faults apply
 	jsonErrors bool                        // errors are JSON, not plain text
@@ -15,8 +15,8 @@ type routeKind struct {
 }
 
 var (
-	pageRoute  = routeKind{faulted: true, measured: true, logLevel: infoOrError}
-	tasksRoute = routeKind{faulted: true, jsonErrors: true, measured: true, logLevel: infoOrError}
+	pageRoute = routeKind{faulted: true, measured: true, logLevel: infoOrError}
+	apiRoute  = routeKind{faulted: true, jsonErrors: true, measured: true, logLevel: infoOrError}
 	// Probes and scrapes arrive every few seconds; show them only when they
 	// fail or when LOG_LEVEL=debug.
 	probeRoute = routeKind{measured: true, logLevel: debugOrWarn}
@@ -24,7 +24,8 @@ var (
 	// Requests to /faults would give away the cause of an incident, so they
 	// stay out of the metrics and the default logs.
 	faultsRoute = routeKind{jsonErrors: true, logLevel: alwaysDebug}
-	// unmatchedRoute is for requests that match no route: 404 or 405.
+	// unmatchedRoute is for requests that match no route: a 404, a 405, or a
+	// redirect to a cleaned path that has no route either.
 	unmatchedRoute = routeKind{measured: true, logLevel: infoOrError}
 )
 

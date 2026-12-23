@@ -65,10 +65,10 @@ func TestRouteKinds(t *testing.T) {
 		{"form, bad input", FaultSettings{}, "POST /tasks", "", 400, text, "info", "/tasks"},
 		{"form, injected error", allErrors, "POST /tasks", "", 500, text, "error", "/tasks"},
 
-		{"tasks", FaultSettings{}, "GET /api/tasks", "", 200, "", "info", "/api/tasks"},
-		{"tasks, not found", FaultSettings{}, "GET /api/tasks/99", "", 404, json, "info", "/api/tasks/{id}"},
-		{"tasks, database down", dbDown, "GET /api/tasks", "", 503, json, "error", "/api/tasks"},
-		{"tasks, injected error", allErrors, "GET /api/tasks", "", 500, json, "error", "/api/tasks"},
+		{"API", FaultSettings{}, "GET /api/tasks", "", 200, "", "info", "/api/tasks"},
+		{"API, not found", FaultSettings{}, "GET /api/tasks/99", "", 404, json, "info", "/api/tasks/{id}"},
+		{"API, database down", dbDown, "GET /api/tasks", "", 503, json, "error", "/api/tasks"},
+		{"API, injected error", allErrors, "GET /api/tasks", "", 500, json, "error", "/api/tasks"},
 
 		{"liveness, faults active", FaultSettings{ErrorRate: 1, DBDown: true}, "GET /healthz", "", 200, "", "debug", "/healthz"},
 		{"readiness, errors injected elsewhere", allErrors, "GET /readyz", "", 200, "", "debug", "/readyz"},
