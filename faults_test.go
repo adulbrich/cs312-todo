@@ -25,8 +25,9 @@ func fixedRolls(t *testing.T, f *Faults, rolls ...float64) {
 }
 
 // inject sends one request through f and reports how long it took, whether
-// it reached the app, and the status. Call it inside synctest.Test, where the
-// clock is fake: a 400ms fault takes exactly 400ms and no real time.
+// it reached the app, and the status. To check the time, call it inside
+// synctest.Test, where the clock is fake: a 400ms fault takes exactly 400ms
+// and no real time.
 func inject(f *Faults) (elapsed time.Duration, reached bool, status int) {
 	app := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true })
 	rec := httptest.NewRecorder()
@@ -43,10 +44,10 @@ func TestUpdateChangesOnlyTheFieldsSent(t *testing.T) {
 		want  FaultSettings
 	}{
 		{"nothing", faultPatch{}, start},
-		{"latency", faultPatch{Latency: ptr("1s")}, FaultSettings{time.Second, 0.05, 0.02, true}},
-		{"latency rate to zero", faultPatch{LatencyRate: ptr(0.0)}, FaultSettings{400 * time.Millisecond, 0, 0.02, true}},
-		{"error rate", faultPatch{ErrorRate: ptr(1.0)}, FaultSettings{400 * time.Millisecond, 0.05, 1, true}},
-		{"db_down to false", faultPatch{DBDown: ptr(false)}, FaultSettings{400 * time.Millisecond, 0.05, 0.02, false}},
+		{"latency", faultPatch{Latency: ptr("1s")}, FaultSettings{Latency: time.Second, LatencyRate: 0.05, ErrorRate: 0.02, DBDown: true}},
+		{"latency rate to zero", faultPatch{LatencyRate: ptr(0.0)}, FaultSettings{Latency: 400 * time.Millisecond, LatencyRate: 0, ErrorRate: 0.02, DBDown: true}},
+		{"error rate", faultPatch{ErrorRate: ptr(1.0)}, FaultSettings{Latency: 400 * time.Millisecond, LatencyRate: 0.05, ErrorRate: 1, DBDown: true}},
+		{"db_down to false", faultPatch{DBDown: ptr(false)}, FaultSettings{Latency: 400 * time.Millisecond, LatencyRate: 0.05, ErrorRate: 0.02, DBDown: false}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -96,30 +97,52 @@ func TestUpdateRejectsTheWholePatch(t *testing.T) {
 	}
 }
 
-// Two overlapping updates must both survive. Left to chance they almost never
-// overlap, so this test holds the lock to force it: a second change lands
-// after the update has started and before it can write.
-func TestUpdateKeepsAnOverlappingChange(t *testing.T) {
-	f := NewFaults(DefaultFaultSettings())
-	done := make(chan error, 1)
-
+// overlap runs update, which must change f, and turns the database fault on
+// after update has started and before it can write. Left to chance the two
+// almost never overlap, so this holds the lock to force it.
+func overlap(t *testing.T, f *Faults, update func()) {
+	t.Helper()
+	done := make(chan struct{})
 	f.mu.RLock()
 	go func() {
-		_, err := f.Update(faultPatch{ErrorRate: ptr(0.5)})
-		done <- err
+		defer close(done)
+		update()
 	}()
-	// TryRLock fails once Update is waiting for the write lock.
+	// TryRLock fails once update is waiting for the write lock.
+	deadline := time.Now().Add(5 * time.Second)
 	for f.mu.TryRLock() {
 		f.mu.RUnlock()
+		if time.Now().After(deadline) {
+			f.mu.RUnlock()
+			t.Fatal("the update never waited for the write lock")
+		}
 		runtime.Gosched()
 	}
 	f.settings.DBDown = true
 	f.mu.RUnlock()
+	<-done
+}
 
-	if err := <-done; err != nil {
+func TestUpdateKeepsAnOverlappingChange(t *testing.T) {
+	f := NewFaults(DefaultFaultSettings())
+	var err error
+	overlap(t, f, func() { _, err = f.Update(faultPatch{ErrorRate: ptr(0.5)}) })
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got := f.Get(); got.ErrorRate != 0.5 || !got.DBDown {
+		t.Fatalf("a change was lost: %+v, want error rate 0.5 and database down", got)
+	}
+}
+
+// The same through POST /faults, so the handler cannot go back to reading and
+// storing in separate steps.
+func TestPostFaultsKeepsAnOverlappingChange(t *testing.T) {
+	app := newTestApp(t, func(c *Config) { c.AllowFaults = true })
+	var rec *httptest.ResponseRecorder
+	overlap(t, app.faults, func() { rec = app.do("POST", "/faults", `{"error_rate":0.5}`) })
+	wantStatus(t, rec, 200)
+	if got := app.faults.Get(); got.ErrorRate != 0.5 || !got.DBDown {
 		t.Fatalf("a change was lost: %+v, want error rate 0.5 and database down", got)
 	}
 }

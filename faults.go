@@ -131,8 +131,8 @@ func (f *Faults) Update(p faultPatch) (FaultSettings, error) {
 	return next, nil
 }
 
-// Set replaces all the settings, unchecked. Tests use it to start from a
-// known state; to change live settings, use Update.
+// Set replaces all the settings, unchecked. Only tests use it; the app uses
+// Update.
 func (f *Faults) Set(s FaultSettings) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
