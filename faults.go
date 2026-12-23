@@ -24,6 +24,11 @@ type FaultSettings struct {
 	DBDown bool
 }
 
+// DefaultFaultSettings injects nothing, and delays every app request once
+// Latency is set. Start from it: a zero FaultSettings has LatencyRate 0,
+// which means "delay no requests" however long the latency is.
+func DefaultFaultSettings() FaultSettings { return FaultSettings{LatencyRate: 1} }
+
 // validRate reports whether f is a fraction from 0 to 1. Written this way
 // round so NaN, which fails every comparison, is rejected too.
 func validRate(f float64) bool { return f >= 0 && f <= 1 }
@@ -71,6 +76,8 @@ type faultPatch struct {
 	DBDown      *bool    `json:"db_down"`
 }
 
+// apply returns s with the patch merged in, or an error if the result is not
+// valid.
 func (p faultPatch) apply(s FaultSettings) (FaultSettings, error) {
 	if p.Latency != nil {
 		d, err := time.ParseDuration(*p.Latency)
@@ -110,7 +117,22 @@ func (f *Faults) Get() FaultSettings {
 	return f.settings
 }
 
-// Set replaces the settings.
+// Update merges a partial change into the settings and returns the settings
+// now in force. An invalid change is rejected whole. The lock is held from
+// read to write, so overlapping updates cannot undo each other.
+func (f *Faults) Update(p faultPatch) (FaultSettings, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next, err := p.apply(f.settings)
+	if err != nil {
+		return f.settings, err
+	}
+	f.settings = next
+	return next, nil
+}
+
+// Set replaces all the settings, unchecked. Only tests use it; the app uses
+// Update.
 func (f *Faults) Set(s FaultSettings) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
