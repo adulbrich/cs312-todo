@@ -306,7 +306,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
-	if err := s.store.Ping(ctx); err != nil {
+	err := s.store.Ping(ctx)
+	if errors.Is(err, context.Canceled) {
+		return // the client gave up; observe logs the request as 499
+	}
+	if err != nil {
 		writeError(w, r, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}

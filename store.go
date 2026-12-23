@@ -152,29 +152,39 @@ func (s *Store) DB() *sql.DB { return s.db }
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) check() error {
-	if s.down != nil && s.down() {
-		return ErrUnavailable
+// query is the one way to the database after startup. It runs fn unless the
+// db_down fault is on, and turns whatever went wrong into ErrNotFound,
+// ErrUnavailable with the cause in its text, or context.Canceled when the
+// caller gave up. A deadline is not the caller giving up: the server set it,
+// so running out of time means the database was too slow.
+//
+// Every method that runs a query must do so inside fn.
+func (s *Store) query(ctx context.Context, fn func() error) error {
+	err := ErrUnavailable
+	if s.down == nil || !s.down() {
+		err = fn()
 	}
-	return nil
-}
-
-// unavailable wraps a driver error so callers can match ErrUnavailable and
-// still log the cause.
-func unavailable(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(ctx.Err(), context.Canceled):
+		// Ask ctx, not err: a transaction cut short by a cancelled context
+		// can fail with sql.ErrTxDone, which does not mention it.
+		return context.Canceled
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrNotFound
+	case err == ErrUnavailable:
+		return err
+	}
 	return fmt.Errorf("%w: %v", ErrUnavailable, err)
 }
 
 // Ping runs a real query against the tasks table, for /readyz.
 func (s *Store) Ping(ctx context.Context) error {
-	if err := s.check(); err != nil {
-		return err
-	}
-	var exists bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks)`).Scan(&exists); err != nil {
-		return unavailable(err)
-	}
-	return nil
+	return s.query(ctx, func() error {
+		var exists bool
+		return s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks)`).Scan(&exists)
+	})
 }
 
 // querier is what the read queries need, from either *sql.DB or *sql.Tx.
@@ -184,11 +194,12 @@ type querier interface {
 }
 
 // List returns the newest listLimit tasks, oldest first.
-func (s *Store) List(ctx context.Context) ([]Task, error) {
-	if err := s.check(); err != nil {
-		return nil, err
-	}
-	return listTasks(ctx, s.db)
+func (s *Store) List(ctx context.Context) (tasks []Task, err error) {
+	err = s.query(ctx, func() (err error) {
+		tasks, err = listTasks(ctx, s.db)
+		return err
+	})
+	return tasks, err
 }
 
 func listTasks(ctx context.Context, q querier) ([]Task, error) {
@@ -197,30 +208,26 @@ func listTasks(ctx context.Context, q querier) ([]Task, error) {
 			SELECT id, title, done, created_at FROM tasks ORDER BY id DESC LIMIT ?
 		) ORDER BY id`, listLimit)
 	if err != nil {
-		return nil, unavailable(err)
+		return nil, err
 	}
 	defer rows.Close()
 	tasks := []Task{}
 	for rows.Next() {
 		t, err := scanTask(rows)
 		if err != nil {
-			return nil, unavailable(err)
+			return nil, err
 		}
 		tasks = append(tasks, t)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, unavailable(err)
+		return nil, err
 	}
 	return tasks, nil
 }
 
 // Get returns one task.
 func (s *Store) Get(ctx context.Context, id int64) (Task, error) {
-	if err := s.check(); err != nil {
-		return Task{}, err
-	}
-	row := s.db.QueryRowContext(ctx, `SELECT id, title, done, created_at FROM tasks WHERE id = ?`, id)
-	return scanOne(row)
+	return s.queryTask(ctx, `SELECT id, title, done, created_at FROM tasks WHERE id = ?`, id)
 }
 
 // Create adds a task with the given title.
@@ -229,63 +236,62 @@ func (s *Store) Create(ctx context.Context, title string) (Task, error) {
 	if n := utf8.RuneCountInString(title); n == 0 || n > maxTitleLen {
 		return Task{}, ErrInvalidTitle
 	}
-	if err := s.check(); err != nil {
-		return Task{}, err
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	row := s.db.QueryRowContext(ctx,
+	return s.queryTask(ctx,
 		`INSERT INTO tasks (title, done, created_at) VALUES (?, 0, ?) RETURNING id, title, done, created_at`,
 		title, now)
-	return scanOne(row)
 }
 
 // SetDone marks a task done or not done.
 func (s *Store) SetDone(ctx context.Context, id int64, done bool) (Task, error) {
-	if err := s.check(); err != nil {
-		return Task{}, err
-	}
-	row := s.db.QueryRowContext(ctx,
+	return s.queryTask(ctx,
 		`UPDATE tasks SET done = ? WHERE id = ? RETURNING id, title, done, created_at`, done, id)
-	return scanOne(row)
+}
+
+// queryTask runs a statement that returns one task.
+func (s *Store) queryTask(ctx context.Context, stmt string, args ...any) (t Task, err error) {
+	err = s.query(ctx, func() (err error) {
+		t, err = scanTask(s.db.QueryRowContext(ctx, stmt, args...))
+		return err
+	})
+	return t, err
 }
 
 // Delete removes a task.
 func (s *Store) Delete(ctx context.Context, id int64) error {
-	if err := s.check(); err != nil {
+	return s.query(ctx, func() error {
+		res, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err == nil && n == 0 {
+			err = sql.ErrNoRows // query turns this into ErrNotFound
+		}
 		return err
-	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id)
-	if err != nil {
-		return unavailable(err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return unavailable(err)
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	})
 }
 
 // ListAndCounts returns List and Counts from one snapshot of the database, so
 // the page's summary always matches the tasks it shows.
 func (s *Store) ListAndCounts(ctx context.Context) (tasks []Task, open, done int, err error) {
-	if err := s.check(); err != nil {
-		return nil, 0, 0, err
-	}
-	// ReadOnly makes the driver send a plain BEGIN instead of the BEGIN
-	// IMMEDIATE that _txlock asks for, so the page never waits for the write
-	// lock. In WAL mode the first read fixes the snapshot both queries see.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	err = s.query(ctx, func() error {
+		// ReadOnly makes the driver send a plain BEGIN instead of the BEGIN
+		// IMMEDIATE that _txlock asks for, so the page never waits for the
+		// write lock. In WAL mode the first read fixes the snapshot both
+		// queries see.
+		tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if tasks, err = listTasks(ctx, tx); err != nil {
+			return err
+		}
+		open, done, err = countTasks(ctx, tx)
+		return err
+	})
 	if err != nil {
-		return nil, 0, 0, unavailable(err)
-	}
-	defer tx.Rollback()
-	if tasks, err = listTasks(ctx, tx); err != nil {
-		return nil, 0, 0, err
-	}
-	if open, done, err = countTasks(ctx, tx); err != nil {
 		return nil, 0, 0, err
 	}
 	return tasks, open, done, nil
@@ -293,19 +299,17 @@ func (s *Store) ListAndCounts(ctx context.Context) (tasks []Task, open, done int
 
 // Counts returns how many tasks are open and done.
 func (s *Store) Counts(ctx context.Context) (open, done int, err error) {
-	if err := s.check(); err != nil {
-		return 0, 0, err
-	}
-	return countTasks(ctx, s.db)
+	err = s.query(ctx, func() (err error) {
+		open, done, err = countTasks(ctx, s.db)
+		return err
+	})
+	return open, done, err
 }
 
 func countTasks(ctx context.Context, q querier) (open, done int, err error) {
 	err = q.QueryRowContext(ctx,
 		`SELECT coalesce(sum(done = 0), 0), coalesce(sum(done = 1), 0) FROM tasks`).Scan(&open, &done)
-	if err != nil {
-		return 0, 0, unavailable(err)
-	}
-	return open, done, nil
+	return open, done, err
 }
 
 // Seed loads tasks if the table is empty. It runs in one write transaction,
@@ -314,63 +318,59 @@ func (s *Store) Seed(ctx context.Context, tasks []Task) error {
 	if len(tasks) == 0 {
 		return nil
 	}
-	if err := s.check(); err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return unavailable(err)
-	}
-	defer tx.Rollback()
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks)`).Scan(&exists); err != nil {
-		return unavailable(err)
-	}
-	if exists {
-		return nil
-	}
-	// Restart IDs as Reset does, so restarting into the seed and POST /reset
-	// give the same next ID even after every task was deleted.
-	if err := restartIDs(ctx, tx); err != nil {
-		return err
-	}
-	if err := insertTasks(ctx, tx, tasks); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return unavailable(err)
-	}
-	return nil
+	return s.query(ctx, func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tasks)`).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		// Restart IDs as Reset does, so restarting into the seed and POST
+		// /reset give the same next ID even after every task was deleted.
+		if err := restartIDs(ctx, tx); err != nil {
+			return err
+		}
+		if err := insertTasks(ctx, tx, tasks); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 // Reset deletes every task, restarts IDs at 1, and loads seed, which may be
 // empty. It returns the resulting task list.
-func (s *Store) Reset(ctx context.Context, seed []Task) ([]Task, error) {
-	if err := s.check(); err != nil {
-		return nil, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
+func (s *Store) Reset(ctx context.Context, seed []Task) (tasks []Task, err error) {
+	err = s.query(ctx, func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tasks`); err != nil {
+			return err
+		}
+		if err := restartIDs(ctx, tx); err != nil {
+			return err
+		}
+		if err := insertTasks(ctx, tx, seed); err != nil {
+			return err
+		}
+		// List inside the transaction, so nothing after the commit can fail:
+		// once the wipe is committed, the handler has the result and logs
+		// the reset.
+		if tasks, err = listTasks(ctx, tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 	if err != nil {
-		return nil, unavailable(err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks`); err != nil {
-		return nil, unavailable(err)
-	}
-	if err := restartIDs(ctx, tx); err != nil {
 		return nil, err
-	}
-	if err := insertTasks(ctx, tx, seed); err != nil {
-		return nil, err
-	}
-	// List inside the transaction, so nothing after the commit can fail: once
-	// the wipe is committed, the handler has the result and logs the reset.
-	tasks, err := listTasks(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, unavailable(err)
 	}
 	return tasks, nil
 }
@@ -378,10 +378,8 @@ func (s *Store) Reset(ctx context.Context, seed []Task) ([]Task, error) {
 // restartIDs drops the AUTOINCREMENT high-water mark, so new IDs continue
 // from the tasks in the table, not from tasks deleted earlier.
 func restartIDs(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`); err != nil {
-		return unavailable(err)
-	}
-	return nil
+	_, err := tx.ExecContext(ctx, `DELETE FROM sqlite_sequence WHERE name = 'tasks'`)
+	return err
 }
 
 func insertTasks(ctx context.Context, tx *sql.Tx, tasks []Task) error {
@@ -390,7 +388,7 @@ func insertTasks(ctx context.Context, tx *sql.Tx, tasks []Task) error {
 			`INSERT INTO tasks (id, title, done, created_at) VALUES (?, ?, ?, ?)`,
 			t.ID, t.Title, t.Done, t.CreatedAt.Format(time.RFC3339))
 		if err != nil {
-			return unavailable(err)
+			return err
 		}
 	}
 	return nil
@@ -409,16 +407,5 @@ func scanTask(sc scanner) (Task, error) {
 		return Task{}, err
 	}
 	t.CreatedAt = ts
-	return t, nil
-}
-
-func scanOne(row *sql.Row) (Task, error) {
-	t, err := scanTask(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Task{}, ErrNotFound
-	}
-	if err != nil {
-		return Task{}, unavailable(err)
-	}
 	return t, nil
 }
