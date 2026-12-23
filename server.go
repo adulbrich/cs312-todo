@@ -294,12 +294,11 @@ func (s *Server) handlePostFaults(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	next, err := patch.apply(s.faults.Get())
+	next, err := s.faults.Update(patch)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.faults.Set(next)
 	// Debug only: at the default level, faults show up as symptoms, not as
 	// a log line that names the cause.
 	s.logger.Debug("faults updated", "request_id", requestIDFrom(r.Context()), "faults", next)

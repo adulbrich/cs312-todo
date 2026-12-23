@@ -28,7 +28,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		Port:   "8080",
 		DBPath: "todo.db",
 		Title:  "cs312-todo",
-		Faults: FaultSettings{LatencyRate: 1},
+		Faults: DefaultFaultSettings(),
 	}
 	var errs []error
 	fail := func(name, value, want string) {
