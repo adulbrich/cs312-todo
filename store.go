@@ -158,7 +158,7 @@ func (s *Store) Close() error { return s.db.Close() }
 // caller gave up. A deadline is not the caller giving up: the server set it,
 // so running out of time means the database was too slow.
 //
-// Every method that touches s.db must do so inside fn.
+// Every method that runs a query must do so inside fn.
 func (s *Store) query(ctx context.Context, fn func() error) error {
 	err := ErrUnavailable
 	if s.down == nil || !s.down() {
@@ -195,7 +195,7 @@ type querier interface {
 
 // List returns the newest listLimit tasks, oldest first.
 func (s *Store) List(ctx context.Context) (tasks []Task, err error) {
-	err = s.query(ctx, func() error {
+	err = s.query(ctx, func() (err error) {
 		tasks, err = listTasks(ctx, s.db)
 		return err
 	})
@@ -219,7 +219,10 @@ func listTasks(ctx context.Context, q querier) ([]Task, error) {
 		}
 		tasks = append(tasks, t)
 	}
-	return tasks, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tasks, nil
 }
 
 // Get returns one task.
@@ -247,7 +250,7 @@ func (s *Store) SetDone(ctx context.Context, id int64, done bool) (Task, error) 
 
 // queryTask runs a statement that returns one task.
 func (s *Store) queryTask(ctx context.Context, stmt string, args ...any) (t Task, err error) {
-	err = s.query(ctx, func() error {
+	err = s.query(ctx, func() (err error) {
 		t, err = scanTask(s.db.QueryRowContext(ctx, stmt, args...))
 		return err
 	})
@@ -263,7 +266,7 @@ func (s *Store) Delete(ctx context.Context, id int64) error {
 		}
 		n, err := res.RowsAffected()
 		if err == nil && n == 0 {
-			err = sql.ErrNoRows
+			err = sql.ErrNoRows // query turns this into ErrNotFound
 		}
 		return err
 	})
@@ -288,12 +291,15 @@ func (s *Store) ListAndCounts(ctx context.Context) (tasks []Task, open, done int
 		open, done, err = countTasks(ctx, tx)
 		return err
 	})
-	return tasks, open, done, err
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return tasks, open, done, nil
 }
 
 // Counts returns how many tasks are open and done.
 func (s *Store) Counts(ctx context.Context) (open, done int, err error) {
-	err = s.query(ctx, func() error {
+	err = s.query(ctx, func() (err error) {
 		open, done, err = countTasks(ctx, s.db)
 		return err
 	})
@@ -365,7 +371,10 @@ func (s *Store) Reset(ctx context.Context, seed string) (tasks []Task, err error
 		}
 		return tx.Commit()
 	})
-	return tasks, err
+	if err != nil {
+		return nil, err
+	}
+	return tasks, nil
 }
 
 // restartIDs drops the AUTOINCREMENT high-water mark, so new IDs continue

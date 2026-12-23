@@ -314,10 +314,12 @@ func (s *Server) handlePostFaults(w http.ResponseWriter, r *http.Request) {
 
 // fail maps store errors to status codes.
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
-	switch {
-	case errors.Is(err, context.Canceled):
+	if r.Context().Err() != nil {
 		// The client went away mid-query. That is not a database outage and
 		// nobody is left to answer; observe logs the request as 499.
+		return
+	}
+	switch {
 	case errors.Is(err, ErrNotFound):
 		writeError(w, r, http.StatusNotFound, "task not found")
 	case errors.Is(err, ErrInvalidTitle):

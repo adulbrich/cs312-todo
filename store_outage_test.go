@@ -93,9 +93,10 @@ func TestReadyzFailsWhenTheDatabaseIsSlow(t *testing.T) {
 	wantStatus(t, rec, http.StatusServiceUnavailable)
 }
 
-// The client gives up while the transaction is open. database/sql rolls back
-// by itself, so the next call can fail with ErrTxDone, not context.Canceled.
-func TestCancelDuringTransactionIsNotAnOutage(t *testing.T) {
+// When a context ends during a transaction, database/sql rolls back by itself
+// and the next call can fail with sql.ErrTxDone, which does not mention the
+// cancellation. fn returns that error here in place of a real transaction.
+func TestCancelHiddenByTheErrorIsNotAnOutage(t *testing.T) {
 	s := openMemory(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -120,6 +121,25 @@ func TestCancelledRequestsLogAs499(t *testing.T) {
 			if len(lines) != 1 || lines[0]["message"] != "request" || lines[0]["http_status"] != float64(499) {
 				t.Errorf("cancelled GET %s, db_down %v logged %v, want one request line with 499", path, dbDown, lines)
 			}
+		}
+	}
+}
+
+// These fail before any query runs, so the Store cannot report the
+// cancellation. fail has to notice it.
+func TestCancelledBadRequestsLogAs499(t *testing.T) {
+	for _, tc := range []struct{ method, path, body string }{
+		{"GET", "/api/tasks/abc", ""},
+		{"POST", "/api/tasks", `{"title":""}`},
+	} {
+		app := newTestApp(t, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)).WithContext(ctx)
+		app.handler.ServeHTTP(httptest.NewRecorder(), req)
+		lines := app.logs.lines(t)
+		if len(lines) != 1 || lines[0]["http_status"] != float64(499) {
+			t.Errorf("cancelled %s %s logged %v, want one request line with 499", tc.method, tc.path, lines)
 		}
 	}
 }
